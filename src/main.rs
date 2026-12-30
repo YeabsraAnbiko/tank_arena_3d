@@ -1,7 +1,9 @@
 mod audio;
+mod blur;
 mod ctf;
 mod gfx;
 mod net;
+mod pbr;
 mod settings;
 mod sim;
 mod ui;
@@ -74,6 +76,7 @@ struct App {
     pending_events: Vec<Event>,
     cam: CamState,
     scene: Scene,
+    blur: blur::MotionBlur,
     tracks: TrackAnim,
     demo_tracks: TrackAnim,
     ui: Ui,
@@ -125,6 +128,13 @@ struct TouchCtl {
     boost_grace: f32,
     tap_pending: bool,
     item_pressed: bool,
+}
+
+/// How loud an event is from the player's tank: quieter with distance, muffled behind cover.
+fn hearing(world: &World, my_id: u32, e: &sim::Event) -> f32 {
+    let Some(t) = world.tank(my_id) else { return 0.7 };
+    let near = 1.0 / (1.0 + ((e.x - t.x).hypot(e.y - t.y) / 500.0).powi(2));
+    if sim::sees(&world.obstacles, (t.x, t.y), (e.x, e.y)) { near } else { near * 0.35 }
 }
 
 fn demo_world(seed: u64) -> World {
@@ -283,7 +293,7 @@ impl App {
     fn fx(&mut self, events: &[Event]) {
         for e in events {
             spawn_fx(&mut self.particles, e);
-            self.audio.play_event(e);
+            self.audio.play_event(e, 1.0);
         }
     }
 
@@ -362,6 +372,7 @@ async fn main() {
         particles: Vec::new(),
         pending_events: Vec::new(),
         scene: Scene::new(),
+        blur: blur::MotionBlur::new(),
         tracks: TrackAnim::default(),
         demo_tracks: TrackAnim::default(),
         ui,
@@ -430,6 +441,7 @@ async fn main() {
         }
 
         clear_background(Color::new(0.04, 0.06, 0.1, 1.0));
+        app.scene.shadows.set(app.settings.shadows);
         let in_play = matches!(app.screen, Screen::Play);
 
         if in_play {
@@ -448,8 +460,8 @@ async fn main() {
             }
             let cam = app.cam.camera(&app.demo, 99, dt);
             set_camera(&cam);
-            app.demo_tracks.update(&app.demo);
-            app.scene.draw_world(&app.demo, get_time() as f32, &app.demo_tracks, None, None, cam.position);
+            app.demo_tracks.update(&app.demo, dt);
+            app.scene.draw_world(&app.demo, get_time() as f32, &app.demo_tracks, None, None, &cam);
             set_default_camera();
             draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.03, 0.05, 0.1, 0.62));
             run_menus(&mut app);
@@ -657,9 +669,9 @@ fn run_menus(app: &mut App) {
         }
         Screen::Settings => {
             app.ui.title("SETTINGS", 64.0);
-            app.ui.panel(300.0, 104.0, 680.0, 556.0);
+            app.ui.panel(300.0, 104.0, 680.0, if app.touch_mode { 600.0 } else { 556.0 });
             let before = app.settings.serialize();
-            let (bh, step) = (54.0, 62.0);
+            let (bh, step) = if app.touch_mode { (50.0, 56.0) } else { (54.0, 62.0) };
             let row = |i: f32| 122.0 + i * step;
             // name
             app.ui.text("Name", 340.0, row(0.0) + 27.0, 26.0, DIM, Align::Left);
@@ -711,24 +723,33 @@ fn run_menus(app: &mut App) {
                 app.settings.sens = (((sv * 10.0).round() + 1.0) / 10.0).min(3.0);
             }
             app.ui.text(&format!("{:.1}x", sv), 750.0, row(4.0) + 27.0, 28.0, TEXT, Align::Center);
-            let mut next = 5.0;
+            app.ui.text("Effects", 340.0, row(5.0) + 27.0, 26.0, DIM, Align::Left);
+            let sh_label = if app.settings.shadows { "SHADOWS ON" } else { "SHADOWS OFF" };
+            if app.ui.button(560.0, row(5.0), 185.0, bh, sh_label, Style::Normal) {
+                app.settings.shadows = !app.settings.shadows;
+            }
+            let bl_label = if app.settings.blur { "BLUR ON" } else { "BLUR OFF" };
+            if app.ui.button(755.0, row(5.0), 185.0, bh, bl_label, Style::Normal) {
+                app.settings.blur = !app.settings.blur;
+            }
+            let mut next = 6.0;
             if app.touch_mode {
-                app.ui.text("Touch aim", 340.0, row(5.0) + 27.0, 26.0, DIM, Align::Left);
+                app.ui.text("Touch aim", 340.0, row(6.0) + 27.0, 26.0, DIM, Align::Left);
                 let aim_label = if app.settings.aim_stick { "RIGHT STICK" } else { "DRAG RIGHT SIDE" };
-                if app.ui.button(560.0, row(5.0), 380.0, bh, aim_label, Style::Normal) {
+                if app.ui.button(560.0, row(6.0), 380.0, bh, aim_label, Style::Normal) {
                     app.settings.aim_stick = !app.settings.aim_stick;
                 }
-                app.ui.text("Touch move", 340.0, row(6.0) + 27.0, 26.0, DIM, Align::Left);
+                app.ui.text("Touch move", 340.0, row(7.0) + 27.0, 26.0, DIM, Align::Left);
                 let mv_label = if app.settings.aim_drive { "AIM + DRIVE BUTTON" } else { "LEFT STICK" };
-                if app.ui.button(560.0, row(6.0), 380.0, bh, mv_label, Style::Normal) {
+                if app.ui.button(560.0, row(7.0), 380.0, bh, mv_label, Style::Normal) {
                     app.settings.aim_drive = !app.settings.aim_drive;
                 }
-                app.ui.text("Tap to fire", 340.0, row(7.0) + 27.0, 26.0, DIM, Align::Left);
+                app.ui.text("Tap to fire", 340.0, row(8.0) + 27.0, 26.0, DIM, Align::Left);
                 let tf_label = if app.settings.tap_fire { "ON" } else { "OFF" };
-                if app.ui.button(560.0, row(7.0), 380.0, bh, tf_label, Style::Normal) {
+                if app.ui.button(560.0, row(8.0), 380.0, bh, tf_label, Style::Normal) {
                     app.settings.tap_fire = !app.settings.tap_fire;
                 }
-                next = 8.0;
+                next = 9.0;
             }
             if app.ui.button(cx - 150.0, row(next) + 6.0, 300.0, 50.0, "BACK", Style::Primary) {
                 app.settings.save();
@@ -860,14 +881,16 @@ fn run_menus(app: &mut App) {
                 ..Default::default()
             };
             set_camera(&cam);
+            app.scene.begin_preview(&cam);
             let mut b = Batch::new();
             b.cyl(vec3(0.0, -0.05, 0.0), 1.5, 0.1, Color::new(0.2, 0.22, 0.26, 1.0));
             b.cyl(vec3(0.0, -0.01, 0.0), 1.38, 0.04, Color::new(0.3, 0.32, 0.37, 1.0));
             let mut tank = Tank::new(0, 0, "", ARENA_W / 2.0, ARENA_H / 2.0, t * 0.55, false);
             tank.set_kind(sel);
             tank.turret = tank.angle + (t * 0.8).sin() * 0.5;
-            app.scene.draw_tank(&mut b, &tank, 0, t, (t * 0.6, t * 0.6), false, true);
+            app.scene.draw_tank(&mut b, &tank, 0, t, (t * 0.6, t * 0.6), Fx::default(), 0.0, false, true);
             b.flush();
+            app.scene.end_preview();
             set_default_camera();
 
             app.ui.title("GARAGE", 62.0);
@@ -1239,6 +1262,7 @@ fn gather_drive(app: &mut App, dt: f32, frame: u64) -> Control {
         if frame >= start && frame < start + len {
             throttle = th;
             steer = st;
+            c.boost |= th > 1.0; // test hook: throttle above 1 means boost
             c.fire |= fire;
             app.aim += aim_rate * dt;
         }
@@ -1544,7 +1568,11 @@ fn run_play(app: &mut App, dt: f32, hold: &mut HoldTracker, forced: bool, frame:
             let evs = std::mem::take(&mut app.world.events);
             for e in &evs {
                 spawn_fx(&mut app.particles, e);
-                app.audio.play_event(e);
+                let g = hearing(&app.world, my_id, e);
+                app.audio.play_event(e, g);
+                if matches!(e.kind, sim::EventKind::Explode) {
+                    app.cam.jolt(g * 0.8);
+                }
             }
         }
         Mode::Host(h) => {
@@ -1564,7 +1592,11 @@ fn run_play(app: &mut App, dt: f32, hold: &mut HoldTracker, forced: bool, frame:
             let evs = std::mem::take(&mut app.world.events);
             for e in &evs {
                 spawn_fx(&mut app.particles, e);
-                app.audio.play_event(e);
+                let g = hearing(&app.world, my_id, e);
+                app.audio.play_event(e, g);
+                if matches!(e.kind, sim::EventKind::Explode) {
+                    app.cam.jolt(g * 0.8);
+                }
             }
             app.pending_events.extend(evs);
             let over_now = app.world.phase == Phase::GameOver;
@@ -1625,7 +1657,11 @@ fn run_play(app: &mut App, dt: f32, hold: &mut HoldTracker, forced: bool, frame:
             }
             for e in &evs_all {
                 spawn_fx(&mut app.particles, e);
-                app.audio.play_event(e);
+                let g = hearing(&app.world, my_id, e);
+                app.audio.play_event(e, g);
+                if matches!(e.kind, sim::EventKind::Explode) {
+                    app.cam.jolt(g * 0.8);
+                }
             }
             if c.host_timed_out() {
                 client_msg_leave = Some("Lost connection to the host".into());
@@ -1642,30 +1678,42 @@ fn run_play(app: &mut App, dt: f32, hold: &mut HoldTracker, forced: bool, frame:
     if drive {
         app.cam.yaw = app.aim;
     }
-    let cam = app.cam.camera(&app.world, my_id, dt);
+    let mut cam = app.cam.camera(&app.world, my_id, dt);
+    // speed blur: capture the scene off-screen only while it would be visible
+    let (b_rad, b_pan) = match me {
+        Some(t) if drive && app.settings.blur => app.cam.blur(t.kind),
+        _ => (0.0, 0.0),
+    };
+    let blurred = (b_rad > 0.02 || b_pan.abs() > 0.02) && app.blur.available();
+    if blurred {
+        cam.render_target = app.blur.target();
+    }
     set_camera(&cam);
-    app.tracks.update(&app.world);
-    app.scene.draw_world(&app.world, app.play_time, &app.tracks, aim_line.as_ref(), if drive { Some(my_id) } else { None }, cam.position);
+    if blurred {
+        // the off-screen image is not cleared with the screen: drop last frame's colour and depth
+        clear_background(BLACK);
+    }
+    app.tracks.update(&app.world, dt);
+    app.scene.draw_world(&app.world, app.play_time, &app.tracks, aim_line.as_ref(), if drive { Some(my_id) } else { None }, &cam);
     draw_particles(&app.particles);
+    if blurred {
+        app.blur.present(b_rad, b_pan);
+    }
     set_default_camera();
 
     // --- labels over tanks ---
     for t in &app.world.tanks {
         let Some(p) = project(&cam, w3(t.x, t.y, 1.45)) else { continue };
-        let mine = t.id == my_id;
+        // no tag on yourself or wrecks, and enemies only while you can see them
+        let hidden = app.world.tank(my_id).map_or(false, |m| m.team != t.team && !sim::sees(&app.world.obstacles, (m.x, m.y), (t.x, t.y)));
+        if t.id == my_id || !t.alive || hidden {
+            continue;
+        }
         let col = if !t.alive { Color::new(0.5, 0.5, 0.5, 0.8) } else if t.team == 0 { TEAM_BLUE } else { TEAM_RED };
-        let label = if mine { format!("> {} <", t.name) } else { t.name.clone() };
+        let label = t.name.clone();
         let v = app.ui.to_virtual(p);
         app.ui.text(&label, v.x, v.y, 24.0, col, Align::Center);
     }
-    for p in &app.world.pickups {
-        if let Some(sp) = project(&cam, w3(p.x, p.y, 1.0)) {
-            let v = app.ui.to_virtual(sp);
-            let (r, g, b) = p.kind.rgb();
-            app.ui.text(p.kind.label(), v.x, v.y, 24.0, Color::new(r, g, b, 1.0), Align::Center);
-        }
-    }
-
     // crosshair where the cannon points
     if drive && me_alive && !over {
         if let Some(t) = app.world.tank(my_id) {

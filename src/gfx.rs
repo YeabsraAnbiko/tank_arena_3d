@@ -4,6 +4,7 @@
 
 use macroquad::prelude::*;
 
+use crate::pbr::{self, Pbr};
 use crate::sim::*;
 
 /// Simulation units per world unit.
@@ -155,8 +156,7 @@ fn paint_meadow(w: u32, h: u32, scale: f32, tileable: bool, seed: u32) -> Image 
 
 /// Detailed meadow for the arena floor (40 px per world unit).
 pub fn make_ground_texture() -> Texture2D {
-    let img = paint_meadow(ARENA_W as u32, ARENA_H as u32, 1.0, false, 1);
-    let tex = Texture2D::from_image(&img);
+    let tex = Texture2D::from_file_with_format(include_bytes!("../assets/textures/ground.png"), None);
     tex.set_filter(FilterMode::Linear);
     tex
 }
@@ -273,8 +273,7 @@ pub fn make_facility_outer_texture() -> Texture2D {
 }
 
 pub fn make_outer_texture() -> Texture2D {
-    let img = paint_meadow(256, 256, 0.8, true, 50);
-    let tex = Texture2D::from_image(&img);
+    let tex = Texture2D::from_file_with_format(include_bytes!("../assets/textures/outer.png"), None);
     tex.set_filter(FilterMode::Linear);
     tex
 }
@@ -284,7 +283,97 @@ pub fn make_outer_texture() -> Texture2D {
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+/// Ponds: rippling normals, sky reflected more at grazing angles, sun glints, a sandy rim.
+fn water_material() -> Option<Material> {
+    const V: &str = "#version 100
+attribute vec3 position; attribute vec2 texcoord;
+uniform mat4 Model; uniform mat4 Projection;
+varying vec2 uv; varying vec3 wp;
+void main() { uv = texcoord; wp = position; gl_Position = Projection * Model * vec4(position, 1.0); }";
+    const F: &str = "#version 100
+precision highp float;
+varying vec2 uv; varying vec3 wp;
+uniform vec3 CamPos; uniform float Time;
+void main() {
+    vec2 p = uv * 2.0 - 1.0;
+    float edge = pow(pow(abs(p.x), 4.0) + pow(abs(p.y), 4.0), 0.25) + 0.035 * sin(wp.x * 5.0) * sin(wp.z * 6.0);
+    if (edge > 1.0) discard;
+    vec2 s = vec2(0.0);
+    s += vec2(0.8, 0.6) * cos(dot(wp.xz, vec2(4.0, 3.0)) + Time * 1.7);
+    s += vec2(-0.5, 0.86) * cos(dot(wp.xz, vec2(-3.5, 6.1)) + Time * 2.3);
+    s += vec2(0.95, -0.3) * cos(dot(wp.xz, vec2(9.5, -3.0)) + Time * 3.1);
+    vec3 n = normalize(vec3(-s.x * 0.06, 1.0, -s.y * 0.06));
+    vec3 v = normalize(CamPos - wp);
+    vec3 r = reflect(-v, n);
+    float fr = 0.08 + 0.92 * pow(1.0 - max(dot(n, v), 0.0), 3.0);
+    vec3 sky = mix(vec3(0.80, 0.88, 0.92), vec3(0.22, 0.44, 0.78), pow(clamp(r.y, 0.0, 1.0), 0.5));
+    float cloud = smoothstep(0.4, 1.4, sin(r.x * 9.0 + Time * 0.05) + sin(r.z * 7.0));
+    sky = mix(sky, vec3(0.95), cloud * 0.5);
+    vec3 deep = mix(vec3(0.02, 0.10, 0.11), vec3(0.16, 0.26, 0.18), smoothstep(0.5, 0.9, edge));
+    vec3 col = mix(deep, sky, clamp(fr + 0.42, 0.0, 1.0));
+    col += vec3(1.0, 0.92, 0.7) * pow(max(dot(r, normalize(vec3(-0.35, 0.8, 0.5))), 0.0), 220.0) * 1.5;
+    col = mix(col, vec3(0.42, 0.34, 0.22), smoothstep(0.88, 0.93, edge));
+    gl_FragColor = vec4(col, 1.0);
+}";
+    load_material(
+        ShaderSource::Glsl { vertex: V, fragment: F },
+        MaterialParams {
+            pipeline_params: macroquad::miniquad::PipelineParams { depth_test: macroquad::miniquad::Comparison::LessOrEqual, depth_write: true, ..Default::default() },
+            uniforms: vec![macroquad::miniquad::UniformDesc::new("CamPos", macroquad::miniquad::UniformType::Float3), macroquad::miniquad::UniformDesc::new("Time", macroquad::miniquad::UniformType::Float1)],
+            ..Default::default()
+        },
+    )
+    .map_err(|e| eprintln!("water shader unavailable: {e:?}"))
+    .ok()
+}
+
+/// Textured cut-out quads, split to stay under macroquad's per-draw limits.
+fn cards(quads: &[[Vertex; 4]], tex: &Texture2D) -> Vec<Mesh> {
+    quads
+        .chunks(150)
+        .map(|c| Mesh {
+            vertices: c.iter().flatten().cloned().collect(),
+            indices: (0..c.len() as u16).flat_map(|q| [q * 4, q * 4 + 1, q * 4 + 2, q * 4, q * 4 + 2, q * 4 + 3]).collect(),
+            texture: Some(tex.clone()),
+        })
+        .collect()
+}
+
+fn card(foot: Vec3, right: Vec3, up: Vec3, n: Vec3, c: Color) -> [Vertex; 4] {
+    let n = n.normalize_or_zero();
+    [(-1.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| {
+        let mut v = Vertex::new2(foot + right * x + up * y, vec2(x * 0.5 + 0.5, 1.0 - y), c);
+        v.normal = vec4(n.x, n.y, n.z, mat_code(0.95, 0.0));
+        v
+    })
+}
+
+/// A crown of leaf clusters around `c`.
+fn canopy(out: &mut Vec<[Vertex; 4]>, c: Vec3, r: f32, tone: f32, seed: i32) {
+    for k in 0..34 {
+        let a = TAU * hash(seed, k, 81);
+        let h = hash(seed, k, 82) * 2.0 - 1.0;
+        let d = vec3(a.cos() * (1.0 - h * h).sqrt(), h * 0.75, a.sin() * (1.0 - h * h).sqrt());
+        let p = c + d * r * (0.45 + 0.45 * hash(seed, k, 83));
+        let spin = a + 1.2 + hash(seed, k, 84);
+        let s = r * 0.48;
+        let up = vec3(d.x * 0.4, 1.0, d.z * 0.4).normalize() * s * 2.0;
+        let g = tone * (0.85 + 0.25 * h.max(0.0));
+        out.push(card(p - up * 0.5, vec3(spin.cos(), 0.0, spin.sin()) * s, up, d + Vec3::Y, Color::new(g, g, g * 0.95, 1.0)));
+    }
+}
+
+/// Set once the PBR material compiled; the fixed vertex shading below is then bypassed.
+pub static PBR_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn pbr_on() -> bool {
+    PBR_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn light(n: Vec3) -> f32 {
+    if pbr_on() {
+        return 1.0;
+    }
     let l = vec3(-0.35, 0.8, 0.5).normalize();
     (0.5 + 0.6 * n.normalize_or_zero().dot(l).max(0.0)).min(1.0)
 }
@@ -307,15 +396,37 @@ pub struct Batch {
     /// When set, finished meshes are collected here instead of being drawn
     /// (used once at start-up to bake the static scenery).
     capture: Option<Vec<Mesh>>,
+    /// Material code written into every vertex (see pbr.rs): roughness + 16 * metalness.
+    rm: f32,
+    /// Leave out the fake blob shadows (the real shadow map replaces them).
+    pub no_blobs: bool,
+}
+
+/// Packs roughness / metalness (0..1) into the vertex material code.
+pub fn mat_code(rough: f32, metal: f32) -> f32 {
+    (rough.clamp(0.0, 1.0) * 15.0).round() + 16.0 * (metal.clamp(0.0, 1.0) * 15.0).round()
 }
 
 impl Batch {
+    /// Material for everything drawn until the next call.
+    pub fn mat(&mut self, rough: f32, metal: f32) {
+        self.rm = mat_code(rough, metal);
+    }
+
+    fn vx(&self, p: Vec3, uv: Vec2, col: Color, n: Vec3) -> Vertex {
+        let mut v = Vertex::new2(p, uv, col);
+        v.normal = vec4(n.x, n.y, n.z, self.rm);
+        v
+    }
+
     pub fn new() -> Batch {
         Batch {
             v: Vec::with_capacity(8192),
             i: Vec::with_capacity(16384),
             scratch: Mesh { vertices: Vec::new(), indices: Vec::new(), texture: None },
             capture: None,
+            rm: mat_code(0.75, 0.0),
+            no_blobs: false,
         }
     }
 
@@ -358,12 +469,14 @@ impl Batch {
         }
     }
 
-    fn quad(&mut self, p: [Vec3; 4], col: Color) {
+    fn quad(&mut self, p: [Vec3; 4], col: Color, n: Vec3) {
         self.room(4);
         let base = self.v.len() as u16;
+        let n = n.normalize_or_zero();
         for (k, pt) in p.iter().enumerate() {
             let uv = [vec2(0., 0.), vec2(1., 0.), vec2(1., 1.), vec2(0., 1.)][k];
-            self.v.push(Vertex::new2(*pt, uv, col));
+            let v = self.vx(*pt, uv, col, n);
+            self.v.push(v);
         }
         self.i.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
@@ -389,14 +502,14 @@ impl Batch {
         ];
         for (i, (n, corners)) in faces.iter().enumerate() {
             if mask & (1 << i) != 0 {
-                self.quad(*corners, shade(col, light(*n)));
+                self.quad(*corners, shade(col, light(*n)), *n);
             }
         }
     }
 
     /// One lit quad facing `normal` (flat details such as spokes).
     pub fn flat_quad(&mut self, p: [Vec3; 4], col: Color, normal: Vec3) {
-        self.quad(p, shade(col, light(normal)));
+        self.quad(p, shade(col, light(normal)), normal);
     }
 
     /// Box rotated only around the vertical axis (`yaw` as in the simulation).
@@ -414,10 +527,13 @@ impl Batch {
         // caps
         for (sign, col) in [(1.0f32, shade(a, light(az))), (-1.0, shade(a, light(-az)))] {
             let center = self.v.len() as u16;
-            self.v.push(Vertex::new2(c + az * (sign * thick / 2.0), vec2(0.5, 0.5), col));
+            let cn = az * sign;
+            let v = self.vx(c + az * (sign * thick / 2.0), vec2(0.5, 0.5), col, cn);
+            self.v.push(v);
             for j in 0..n {
                 let ang = rot + j as f32 * TAU / n as f32;
-                self.v.push(Vertex::new2(pt(ang, sign * thick / 2.0), vec2(0.0, 0.0), col));
+                let v = self.vx(pt(ang, sign * thick / 2.0), vec2(0.0, 0.0), col, cn);
+                self.v.push(v);
             }
             for j in 0..n {
                 self.i.extend_from_slice(&[center, center + 1 + j as u16, center + 1 + ((j + 1) % n) as u16]);
@@ -430,7 +546,7 @@ impl Batch {
             let mid = (a0 + a1) / 2.0;
             let normal = q * vec3(mid.cos(), mid.sin(), 0.0);
             let col = shade(if j % 2 == 0 { a } else { b }, light(normal));
-            self.quad([pt(a0, -thick / 2.0), pt(a1, -thick / 2.0), pt(a1, thick / 2.0), pt(a0, thick / 2.0)], col);
+            self.quad([pt(a0, -thick / 2.0), pt(a1, -thick / 2.0), pt(a1, thick / 2.0), pt(a0, thick / 2.0)], col, normal);
         }
     }
 
@@ -454,7 +570,8 @@ impl Batch {
                 let th = TAU * j as f32 / lon as f32;
                 let n = vec3(phi.cos() * th.cos(), phi.sin(), phi.cos() * th.sin());
                 let pos = c + vec3(n.x * r, n.y * r * sy, n.z * r);
-                self.v.push(Vertex::new2(pos, vec2(0., 0.), shade(col, light(n))));
+                let v = self.vx(pos, vec2(0., 0.), shade(col, light(n)), vec3(n.x, n.y / sy.max(0.05), n.z));
+                self.v.push(v);
             }
         }
         for i in 0..lat {
@@ -470,14 +587,22 @@ impl Batch {
     pub fn tri(&mut self, p: [Vec3; 3], c: [Color; 3]) {
         self.room(3);
         let base = self.v.len() as u16;
+        let mut n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+        if n.y < 0.0 {
+            n = -n;
+        }
         for k in 0..3 {
-            self.v.push(Vertex::new2(p[k], vec2(0., 0.), c[k]));
+            let v = self.vx(p[k], vec2(0., 0.), c[k], n);
+            self.v.push(v);
         }
         self.i.extend_from_slice(&[base, base + 1, base + 2]);
     }
 
     /// Flat soft shadow on the ground.
     pub fn shadow(&mut self, c: Vec3, rx: f32, rz: f32, yaw: f32) {
+        if self.no_blobs {
+            return;
+        }
         self.room(20);
         let col = Color::new(0.0, 0.0, 0.0, 0.32);
         let center = self.v.len() as u16;
@@ -531,6 +656,27 @@ struct TrackState {
     a: f32,
     left: f32,
     right: f32,
+    /// Smoothed speed along the hull (sim units/s) and turn rate (rad/s).
+    spd: f32,
+    spd_prev: f32,
+    acc: f32,
+    yaw: f32,
+    /// Springs for hull pitch (nose up +) and roll (left side down +... see draw_tank).
+    pitch: f32,
+    pitch_v: f32,
+    roll: f32,
+    roll_v: f32,
+    cd_prev: f32,
+    hp_prev: i32,
+    kick: f32,
+}
+
+/// What the hull is doing on screen: used for the suspension sway, dust and blur.
+#[derive(Clone, Copy, Default)]
+pub struct Fx {
+    pub pitch: f32,
+    pub roll: f32,
+    pub speed: f32,
 }
 
 const TRACK_HALF_GAP: f32 = 0.34;
@@ -550,29 +696,72 @@ impl TrackAnim {
         self.map.clear();
     }
 
-    pub fn update(&mut self, world: &World) {
+    pub fn update(&mut self, world: &World, dt: f32) {
+        let dt = dt.clamp(0.001, 0.05);
         for t in &world.tanks {
             match self.map.get_mut(&t.id) {
                 Some(s) => {
                     if t.alive {
                         let (dx, dy) = (t.x - s.x, t.y - s.y);
                         let dth = wrap_pi(t.angle - s.a);
-                        if dx.hypot(dy) < 80.0 {
+                        let jump = dx.hypot(dy) >= 80.0;
+                        if !jump {
                             let am = s.a + dth / 2.0;
                             let d = (dx * am.cos() + dy * am.sin()) / UNIT;
                             s.left += d + dth * TRACK_HALF_GAP;
                             s.right += d - dth * TRACK_HALF_GAP;
                         }
+                        // mass and follow-through: the hull leans into acceleration and turns
+                        let v = if jump { 0.0 } else { (dx * s.a.cos() + dy * s.a.sin()) / dt };
+                        let k = 1.0 - (-dt / 0.06).exp();
+                        s.spd += (v - s.spd) * k;
+                        let acc = (s.spd - s.spd_prev) / dt;
+                        s.spd_prev = s.spd;
+                        s.acc += (acc - s.acc) * (1.0 - (-dt / 0.1).exp());
+                        let yr = if jump { 0.0 } else { dth / dt };
+                        s.yaw += (yr - s.yaw) * (1.0 - (-dt / 0.1).exp());
+                        let heavy = inertia(t.kind) / 0.17;
+                        let pt = (s.acc * 0.00012 * heavy.sqrt()).clamp(-0.07, 0.07);
+                        let rt = (-s.spd * s.yaw * 0.00035).clamp(-0.07, 0.07);
+                        // a lightly damped spring: overshoots a little and settles
+                        let (w, z) = (13.0 / heavy.sqrt(), 0.4);
+                        s.pitch_v += (-w * w * (s.pitch - pt) - 2.0 * z * w * s.pitch_v) * dt;
+                        s.pitch += s.pitch_v * dt;
+                        s.roll_v += (-w * w * (s.roll - rt) - 2.0 * z * w * s.roll_v) * dt;
+                        s.roll += s.roll_v * dt;
+                        // firing kicks the hull back, a hit shoves it sideways
+                        if t.cooldown > s.cd_prev + 0.001 {
+                            s.pitch_v += 0.9 / heavy;
+                            s.kick = 1.0;
+                        }
+                        if t.hp < s.hp_prev {
+                            s.roll_v += if t.id % 2 == 0 { 1.8 } else { -1.8 };
+                        }
                     }
+                    s.cd_prev = t.cooldown;
+                    s.hp_prev = t.hp;
+                    s.kick = (s.kick - dt * 6.0).max(0.0);
                     s.x = t.x;
                     s.y = t.y;
                     s.a = t.angle;
                 }
                 None => {
-                    self.map.insert(t.id, TrackState { x: t.x, y: t.y, a: t.angle, left: 0.0, right: 0.0 });
+                    self.map.insert(
+                        t.id,
+                        TrackState { x: t.x, y: t.y, a: t.angle, left: 0.0, right: 0.0, spd: 0.0, spd_prev: 0.0, acc: 0.0, yaw: 0.0, pitch: 0.0, pitch_v: 0.0, roll: 0.0, roll_v: 0.0, cd_prev: t.cooldown, hp_prev: t.hp, kick: 0.0 },
+                    );
                 }
             }
         }
+    }
+
+    pub fn fx(&self, id: u32) -> Fx {
+        self.map.get(&id).map(|s| Fx { pitch: s.pitch, roll: s.roll, speed: s.spd }).unwrap_or_default()
+    }
+
+    /// 1 at the instant of a shot, easing to 0: how far the turret has recoiled.
+    pub fn recoil(&self, id: u32) -> f32 {
+        self.map.get(&id).map(|s| s.kick * s.kick).unwrap_or(0.0)
     }
 
     fn get(&self, id: u32) -> (f32, f32) {
@@ -581,7 +770,7 @@ impl TrackAnim {
 }
 
 fn empty_statics() -> Statics {
-    Statics { sky: Mesh { vertices: Vec::new(), indices: Vec::new(), texture: None }, outer: Vec::new(), solid: Vec::new(), brick: Vec::new(), layout: Vec::new() }
+    Statics { foliage: Vec::new(), sky: Mesh { vertices: Vec::new(), indices: Vec::new(), texture: None }, outer: Vec::new(), solid: Vec::new(), brick: Vec::new(), layout: Vec::new() }
 }
 
 // ----------------------------------------------------------------- scene ----
@@ -589,6 +778,7 @@ fn empty_statics() -> Statics {
 /// Everything that never changes, baked once into meshes at start-up so a
 /// frame only has to hand them to the GPU.
 struct Statics {
+    foliage: Vec<Mesh>,
     sky: Mesh,
     outer: Vec<Mesh>,
     solid: Vec<Mesh>,
@@ -612,9 +802,15 @@ pub struct Scene {
     outer_metal: Texture2D,
     brick: Texture2D,
     batch: std::cell::RefCell<Batch>,
+    pbr: Option<Pbr>,
+    /// Real-time sun shadows on or off (settings).
+    pub shadows: std::cell::Cell<bool>,
     /// One baked set per arena: 0 = classic, 1 = foundry (gates).
     statics: [Statics; 3],
     tufts: [Vec<Tuft>; 3],
+    leaves: Texture2D,
+    blades: Texture2D,
+    water: Option<Material>,
 }
 
 const HAZE: Color = Color::new(0.80, 0.88, 0.92, 1.0);
@@ -627,13 +823,20 @@ const BRICK_TILE: f32 = 3.8;
 
 impl Scene {
     pub fn new() -> Scene {
+        let pbr = Pbr::new();
+        PBR_ACTIVE.store(pbr.is_some(), std::sync::atomic::Ordering::Relaxed);
         let mut sc = Scene {
+            pbr,
+            shadows: std::cell::Cell::new(true),
             ground: make_ground_texture(),
             outer: make_outer_texture(),
             ground_metal: make_facility_texture(),
             outer_metal: make_facility_outer_texture(),
             brick: make_brick_texture(),
             batch: std::cell::RefCell::new(Batch::new()),
+            leaves: Texture2D::from_file_with_format(include_bytes!("../assets/textures/leaves.png"), None),
+            blades: Texture2D::from_file_with_format(include_bytes!("../assets/textures/grass.png"), None),
+            water: water_material(),
             statics: [empty_statics(), empty_statics(), empty_statics()],
             tufts: [Vec::new(), Vec::new(), Vec::new()],
         };
@@ -646,6 +849,7 @@ impl Scene {
     /// Builds every static mesh once.
     fn bake(&self, obstacles: &[Obstacle], metal: bool) -> Statics {
         let mut b = Batch::capturing();
+        b.mat(if metal { 0.45 } else { 0.8 }, if metal { 0.6 } else { 0.0 });
         if metal {
             self.hazard_border(&mut b);
         } else {
@@ -657,6 +861,23 @@ impl Scene {
             self.draw_obstacle(&mut b, o, i);
         }
         Statics {
+            foliage: {
+                let mut q = Vec::new();
+                for (i, o) in obstacles.iter().enumerate().filter(|(_, o)| o.kind == ObstacleKind::Tree) {
+                    canopy(&mut q, w3(o.x + o.w / 2.0, o.y + o.h / 2.0, 1.55), 1.05, 1.0, i as i32);
+                }
+                if !metal {
+                    for k in 0..64 {
+                        let (x, z) = ((hash(k, 1, 61) - 0.5) * 156.0, (hash(k, 2, 61) - 0.5) * 128.0);
+                        if x.abs() < ARENA_W / UNIT / 2.0 + 4.5 && z.abs() < ARENA_H / UNIT / 2.0 + 4.5 {
+                            continue;
+                        }
+                        let s = 0.8 + 0.7 * hash(k, 3, 61);
+                        canopy(&mut q, vec3(x, 2.4 * s, z), 1.5 * s, 0.8 + 0.3 * hash(k, 4, 61), 100 + k);
+                    }
+                }
+                cards(&q, &self.leaves)
+            },
             sky: self.sky_mesh(metal),
             outer: self.outer_meshes(metal),
             solid: b.finish(),
@@ -667,7 +888,7 @@ impl Scene {
 
     fn make_tufts(&self, obstacles: &[Obstacle]) -> Vec<Tuft> {
         let mut v = Vec::new();
-        for k in 0..320 {
+        for k in 0..650 {
             let x = 18.0 + hash(k, 1, 70) * (ARENA_W - 36.0);
             let y = 18.0 + hash(k, 2, 70) * (ARENA_H - 36.0);
             if obstacles.iter().any(|o| x > o.x - 14.0 && x < o.x + o.w + 14.0 && y > o.y - 14.0 && y < o.y + o.h + 14.0) {
@@ -682,14 +903,146 @@ impl Scene {
         world.obstacles.len() == st.layout.len() && world.obstacles.iter().zip(&st.layout).all(|(o, l)| (o.x, o.y, o.w, o.h) == *l)
     }
 
-    pub fn draw_world(&self, world: &World, time: f32, tracks: &TrackAnim, aim: Option<&(Vec<(f32, f32)>, bool)>, hide_pips_of: Option<u32>, eye: Vec3) {
+    /// Everything that moves or carries game state: gates, pickups, flags, tanks.
+    fn draw_actors(&self, b: &mut Batch, world: &World, time: f32, tracks: &TrackAnim, hide_pips_of: Option<u32>, eye: Vec3) {
+        self.draw_gates(b, world, time);
+        for p in &world.pickups {
+            self.draw_pickup(b, p, time);
+        }
+        if world.ctf.is_some() {
+            self.draw_ctf(b, world, time);
+        }
+        for t in world.tanks.iter() {
+            let k = index_in_team(world, t.id);
+            // distant tanks are tiny on screen: skip the fine details
+            let hi = (eye - w3(t.x, t.y, 0.0)).length() < 16.0;
+            b.mat(0.5, 0.3);
+            self.draw_tank(b, t, k, time, tracks.get(t.id), tracks.fx(t.id), tracks.recoil(t.id), hide_pips_of != Some(t.id), hi);
+        }
+        b.mat(0.75, 0.0);
+    }
+
+    /// Cues that live in the world instead of on the HUD: ammo / reload / boost rings on the
+    /// ground behind your tank, smoke from damaged tanks, exhaust flames and dust when
+    /// driving hard.
+    fn draw_cues(&self, b: &mut Batch, world: &World, time: f32, tracks: &TrackAnim, mine: Option<u32>) {
+        for t in world.tanks.iter().filter(|t| t.alive) {
+            let fx = tracks.fx(t.id);
+            let base = w3(t.x, t.y, 0.0);
+            let fwd = vec3(t.angle.cos(), 0.0, t.angle.sin());
+            let side = vec3(-fwd.z, 0.0, fwd.x);
+            let seed = t.id as f32 * 1.7;
+
+            // damage: dark smoke, thicker the closer the tank is to dying
+            let frac = t.hp as f32 / t.max_hp() as f32;
+            if frac <= 0.5 {
+                let n = if frac > 0.34 { 3 } else { 5 };
+                for i in 0..n {
+                    let ph = (time * 0.7 + i as f32 / n as f32 + seed).fract();
+                    let drift = vec3((seed + i as f32 * 2.3).sin() * 0.25, 0.0, (seed + i as f32 * 1.1).cos() * 0.25);
+                    let p = base + vec3(0.0, 0.55 + ph * 1.3, 0.0) + drift * ph - fwd * (fx.speed / UNIT) * 0.12 * ph;
+                    let g = 0.16 + 0.1 * ph;
+                    b.sphere_n(p, 0.1 + 0.2 * ph, 1.0, Color::new(g, g, g, 0.55 * (1.0 - ph)), 4, 6);
+                }
+            }
+
+            // hard driving: exhaust flames when boosting, dust off the tracks
+            let v = fx.speed;
+            if v > stats(t.kind).speed * 1.25 {
+                let flick = 0.7 + 0.3 * (time * 40.0 + seed).sin();
+                for sd in [-1.0f32, 1.0] {
+                    let p = base + vec3(0.0, 0.34, 0.0) - fwd * 0.62 + side * (sd * 0.18);
+                    b.sphere_n(p - fwd * 0.1, 0.1 * flick, 1.0, Color::new(1.0, 0.55, 0.15, 0.9), 4, 6);
+                    b.sphere_n(p - fwd * 0.3, 0.06 * flick, 1.0, Color::new(1.0, 0.85, 0.4, 0.8), 4, 6);
+                }
+            }
+            if v.abs() > 35.0 && world.arena != 2 {
+                let amt = ((v.abs() - 35.0) / 90.0).clamp(0.0, 1.0);
+                for sd in [-1.0f32, 1.0] {
+                    for i in 0..3 {
+                        let ph = (time * 1.6 + i as f32 / 3.0 + sd * 0.17 + seed).fract();
+                        let p = base + side * (sd * 0.36) - fwd * (0.45 + ph * 0.9 * v.signum()) + vec3(0.0, 0.06 + ph * 0.3, 0.0);
+                        b.sphere_n(p, 0.07 + 0.12 * ph, 1.0, Color::new(0.62, 0.55, 0.42, 0.4 * amt * (1.0 - ph)), 4, 6);
+                    }
+                }
+            }
+
+            // your own tank's state, mounted on its rear deck
+            if mine == Some(t.id) {
+                let deck = base + vec3(0.0, 0.6, 0.0) - fwd * 0.5;
+                let maxa = t.max_ammo().max(1);
+                for i in 0..maxa {
+                    let off = (i as f32 - (maxa as f32 - 1.0) / 2.0) * (0.6 / maxa as f32);
+                    let col = if i < t.ammo { Color::new(0.95, 0.75, 0.25, 1.0) } else { Color::new(0.12, 0.1, 0.08, 1.0) };
+                    b.box_y(deck + side * off, vec3(0.16, 0.07, 0.06), -t.angle, col);
+                }
+                // one lamp: dim while reloading, then it warms to green; amber when boost is spent
+                let ready = if t.reload > 0.0 { (1.0 - t.reload / t.reload_time()).clamp(0.0, 1.0) * 0.6 } else { 1.0 };
+                let tired = 1.0 - t.stamina.clamp(0.0, 1.0);
+                b.sphere_n(deck - fwd * 0.14, 0.05, 1.0, Color::new(ready * tired, ready, 0.15, 1.0), 4, 6);
+            }
+        }
+    }
+
+    /// Switches to the lit material for things drawn outside `draw_world` (the garage).
+    pub fn begin_preview(&self, cam: &Camera3D) {
+        if let Some(p) = &self.pbr {
+            p.use_main(cam.position, &pbr::look(false), Mat4::IDENTITY, false, (0.9, 0.0));
+        }
+    }
+
+    pub fn end_preview(&self) {
+        if let Some(p) = &self.pbr {
+            p.end_main();
+        }
+    }
+
+    pub fn draw_world(&self, world: &World, time: f32, tracks: &TrackAnim, aim: Option<&(Vec<(f32, f32)>, bool)>, hide_pips_of: Option<u32>, cam: &Camera3D) {
         let t0 = std::time::Instant::now();
+        let eye = cam.position;
         let ai = (world.arena % ARENAS) as usize;
         let st = &self.statics[ai];
-        // opaque things front to back: floor and meadow first, the sky last, so
-        // the GPU can skip the pixels the sky would only overdraw
+        let (hw, hh) = (ARENA_W / UNIT / 2.0, ARENA_H / UNIT / 2.0);
+        let lk = pbr::look(ai == 2);
+        let custom = !Self::same_layout(world, st);
+
+        // ---- sun shadow map: everything that stands up, seen from the sun ----
+        let mut light_vp = Mat4::IDENTITY;
+        let mut shadows = false;
+        if let Some(p) = &self.pbr {
+            let (lcam, m) = p.light_camera(lk.sun_dir, hw, hh);
+            light_vp = m;
+            if self.shadows.get() {
+                shadows = true;
+                p.begin_shadow_pass(&lcam);
+                for m in st.solid.iter().chain(&st.brick) {
+                    draw_mesh(m);
+                }
+                let mut b = self.batch.borrow_mut();
+                b.no_blobs = true;
+                if custom {
+                    for (i, o) in world.obstacles.iter().enumerate() {
+                        self.draw_obstacle(&mut b, o, i);
+                    }
+                }
+                self.draw_actors(&mut b, world, time, tracks, hide_pips_of, eye);
+                b.flush();
+                b.no_blobs = false;
+                drop(b);
+                p.end_shadow_pass();
+                set_camera(cam);
+            }
+        }
+
+        // the sky first, unlit: everything drawn after it is nearer and covers it
+        draw_mesh(&st.sky);
+        if let Some(p) = &self.pbr {
+            p.use_main(eye, &lk, light_vp, shadows, lk.floor);
+        }
+
+        // opaque things: floor and meadow first
         let floor = if ai == 2 { &self.ground_metal } else { &self.ground };
-        draw_plane(vec3(0.0, 0.0, 0.0), vec2(ARENA_W / UNIT / 2.0, ARENA_H / UNIT / 2.0), Some(floor), WHITE);
+        draw_plane(vec3(0.0, 0.0, 0.0), vec2(hw, hh), Some(floor), WHITE);
         for m in st.outer.iter().chain(&st.solid).chain(&st.brick) {
             draw_mesh(m);
         }
@@ -698,42 +1051,61 @@ impl Scene {
             PROF_VERTS.fetch_add(m.vertices.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
 
+        for m in &st.foliage {
+            draw_mesh(m);
+        }
+
         let mut b = self.batch.borrow_mut();
-        if !Self::same_layout(world, st) {
+        b.no_blobs = shadows;
+        if custom {
             // a custom layout (tests): draw obstacles the slow way
             for (i, o) in world.obstacles.iter().enumerate() {
                 self.draw_obstacle(&mut b, o, i);
             }
         }
+        self.draw_grass(&mut b, time, ai);
+        self.draw_actors(&mut b, world, time, tracks, hide_pips_of, eye);
+        b.flush();
+        b.no_blobs = false;
+        if let Some(p) = &self.pbr {
+            p.end_main();
+        }
+
+        // glowing and flat things are not lit
         if ai != 2 {
             self.draw_clouds(&mut b, time);
         }
-        self.draw_grass(&mut b, time, ai);
-        self.draw_gates(&mut b, world, time);
-        for p in &world.pickups {
-            self.draw_pickup(&mut b, p, time);
-        }
-        if world.ctf.is_some() {
-            self.draw_ctf(&mut b, world, time);
-        }
-        for t in world.tanks.iter() {
-            let k = index_in_team(world, t.id);
-            // distant tanks are tiny on screen: skip the fine details
-            let hi = (eye - w3(t.x, t.y, 0.0)).length() < 16.0;
-            self.draw_tank(&mut b, t, k, time, tracks.get(t.id), hide_pips_of != Some(t.id), hi);
-        }
         for bl in &world.bullets {
+            // a streak, not a ball: the tail fades so you can see which way it is flying
             let pos = w3(bl.x, bl.y, 0.6);
             b.sphere_n(pos, 0.11, 1.0, Color::new(1.0, 0.85, 0.3, 1.0), 4, 6);
-            let back = vec3(-bl.vx, 0.0, -bl.vy).normalize_or_zero() * 0.28;
-            b.sphere_n(pos + back, 0.07, 1.0, Color::new(1.0, 0.6, 0.2, 1.0), 4, 6);
+            let back = vec3(-bl.vx, 0.0, -bl.vy).normalize_or_zero();
+            for (d, r, a) in [(0.2f32, 0.085f32, 0.8f32), (0.4, 0.065, 0.5), (0.62, 0.045, 0.28)].iter() {
+                b.sphere_n(pos + back * *d, *r, 1.0, Color::new(1.0, 0.6, 0.2, *a), 4, 6);
+            }
         }
+        self.draw_cues(&mut b, world, time, tracks, hide_pips_of);
         if let Some((pts, hit)) = aim {
             self.draw_aim_line(&mut b, pts, *hit);
         }
         b.flush();
         drop(b);
-        draw_mesh(&st.sky);
+
+        if let Some(m) = &self.water {
+            m.set_uniform("CamPos", eye);
+            m.set_uniform("Time", time);
+            gl_use_material(m);
+            for o in world.obstacles.iter().filter(|o| o.kind == ObstacleKind::Pond) {
+                let (w, d) = (o.w / UNIT + 0.3, o.h / UNIT + 0.3);
+                let c = w3(o.x + o.w / 2.0, o.y + o.h / 2.0, 0.025);
+                draw_mesh(&Mesh {
+                    vertices: [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].iter().map(|&(u, v)| Vertex::new2(c + vec3((u - 0.5) * w, 0.0, (v - 0.5) * d), vec2(u, v), WHITE)).collect(),
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                    texture: None,
+                });
+            }
+            gl_use_default_material();
+        }
 
         // translucent things last
         for p in &world.pickups {
@@ -956,16 +1328,7 @@ impl Scene {
             let tone = 0.8 + 0.4 * hash(k, 4, 61);
             b.shadow(vec3(x + 0.5 * s, 0.01, z + 0.4 * s), 1.4 * s, 1.1 * s, 0.0);
             b.box_y(vec3(x, 0.9 * s, z), vec3(0.34 * s, 1.8 * s, 0.34 * s), 0.0, Color::new(0.36, 0.25, 0.16, 1.0));
-            if hash(k, 5, 61) > 0.45 {
-                for (i, (dx, dy, dz, rr)) in [(0.0, 2.5, 0.0, 1.25), (0.7, 2.2, 0.3, 0.9), (-0.6, 2.3, -0.4, 0.95)].iter().enumerate() {
-                    let g = tone * (0.95 + 0.1 * i as f32);
-                    b.sphere_n(vec3(x + dx * s, dy * s, z + dz * s), rr * s, 0.85, Color::new(0.14 * g, 0.40 * g, 0.12 * g, 1.0), 4, 7);
-                }
-            } else {
-                for (dy, rr) in [(1.7, 1.15), (2.6, 0.9), (3.4, 0.6)] {
-                    b.sphere_n(vec3(x, dy * s, z), rr * s, 1.25, Color::new(0.08 * tone, 0.30 * tone, 0.16 * tone, 1.0), 4, 7);
-                }
-            }
+            
         }
         // bushes and boulders near the walls
         for k in 0..46 {
@@ -1004,19 +1367,19 @@ impl Scene {
     }
 
     /// Swaying tufts of grass scattered over the arena floor.
-    fn draw_grass(&self, b: &mut Batch, time: f32, ai: usize) {
-        let base = Color::new(0.10, 0.27, 0.07, 1.0);
+    fn draw_grass(&self, _b: &mut Batch, time: f32, ai: usize) {
+        let mut q = Vec::new();
         for tf in &self.tufts[ai] {
             let p = w3(tf.x, tf.y, 0.0);
             let sway = (time * 1.6 + tf.x * 0.05 + tf.y * 0.03).sin() * 0.05;
-            let tip = Color::new(0.42 * tf.tone, 0.64 * tf.tone, 0.20 * tf.tone, 1.0);
-            for bl in 0..2 {
-                let a = tf.a0 + bl as f32 * 2.1;
-                let (dx, dz) = (a.cos() * 0.05, a.sin() * 0.05);
-                let lean = vec3(a.cos() * 0.07 + sway, tf.h * (1.0 - 0.2 * bl as f32), a.sin() * 0.07);
-                let side = vec3(-a.sin() * 0.03, 0.0, a.cos() * 0.03);
-                b.tri([p + vec3(dx, 0.0, dz) - side, p + vec3(dx, 0.0, dz) + side, p + lean], [base, base, tip]);
+            for k in 0..2 {
+                let a = tf.a0 + k as f32 * 1.57;
+                let right = vec3(a.cos(), 0.0, a.sin()) * tf.h * 1.2;
+                q.push(card(p, right, vec3(sway, tf.h * 1.7, sway * 0.5), Vec3::Y, Color::new(tf.tone, tf.tone, tf.tone * 0.9, 1.0)));
             }
+        }
+        for m in cards(&q, &self.blades) {
+            draw_mesh(&m);
         }
     }
 
@@ -1057,13 +1420,6 @@ impl Scene {
             }
             ObstacleKind::Pond => {
                 let c = w3(cx, cy, 0.0);
-                b.box_y(vec3(c.x, 0.005, c.z), vec3(w + 0.14, 0.012, d + 0.14), 0.0, Color::new(0.45, 0.36, 0.22, 1.0)); // muddy bank
-                b.box_y(vec3(c.x, 0.03, c.z), vec3(w, 0.02, d), 0.0, Color::new(0.16, 0.38, 0.62, 1.0));
-                b.box_y(vec3(c.x, 0.045, c.z), vec3(w * 0.7, 0.01, d * 0.7), 0.0, Color::new(0.22, 0.5, 0.74, 1.0));
-                for k in 0..4 {
-                    let a = idx as f32 * 1.3 + k as f32 * 1.7;
-                    b.box_y(vec3(c.x + a.cos() * w * 0.25, 0.058, c.z + a.sin() * d * 0.25), vec3(0.28, 0.006, 0.05), a, Color::new(0.75, 0.88, 0.95, 1.0)); // ripples
-                }
                 for k in 0..7 {
                     let a = k as f32 * 0.9 + idx as f32;
                     let (rx, rz) = (c.x + a.cos() * (w / 2.0 + 0.05), c.z + a.sin() * (d / 2.0 + 0.05));
@@ -1084,9 +1440,6 @@ impl Scene {
                 let g = 0.85 + 0.3 * hash(idx as i32, 3, 24);
                 b.shadow(vec3(c.x + 0.3, 0.01, c.z + 0.25), 0.8, 0.65, 0.0);
                 b.box_y(vec3(c.x, 0.5, c.z), vec3(0.3, 1.0, 0.3), 0.0, Color::new(0.38, 0.26, 0.16, 1.0));
-                b.sphere_n(vec3(c.x, 1.45, c.z), 0.95, 0.9, Color::new(0.14 * g, 0.4 * g, 0.12 * g, 1.0), 4, 7);
-                b.sphere_n(vec3(c.x + 0.4, 1.2, c.z + 0.15), 0.65, 0.9, Color::new(0.18 * g, 0.46 * g, 0.14 * g, 1.0), 4, 7);
-                b.sphere_n(vec3(c.x - 0.35, 1.25, c.z - 0.2), 0.6, 0.9, Color::new(0.12 * g, 0.36 * g, 0.1 * g, 1.0), 4, 7);
             }
             ObstacleKind::Block => {
                 let c = w3(cx, cy, 0.0);
@@ -1175,11 +1528,27 @@ impl Scene {
             }
         }
         for m in &c.mines {
-            let col = team_color(m.team, 0);
-            let pos = w3(m.x, m.y, 0.07);
-            b.cyl(pos, 0.3, 0.14, Color::new(0.2, 0.2, 0.22, 1.0));
-            let on = m.armed() && (time * 4.0).sin() > 0.0;
-            b.sphere_n(pos + vec3(0.0, 0.14, 0.0), 0.1, 1.0, if on { Color::new(1.0, 0.15, 0.1, 1.0) } else { col }, 4, 6);
+            let pos = w3(m.x, m.y, 0.0);
+            let team = team_color(m.team, 0);
+            let lit = m.armed() && (time * 6.0).sin() > 0.0;
+            let iron = Color::new(0.07, 0.07, 0.09, 1.0);
+            b.mat(0.3, 0.7);
+            b.sphere_n(pos + vec3(0.0, 0.3, 0.0), 0.3, 1.0, iron, 8, 12);
+            b.cyl(pos + vec3(0.0, 0.62, 0.0), 0.1, 0.1, Color::new(0.45, 0.45, 0.48, 1.0));
+            b.mat(0.8, 0.0);
+            for (x, y) in [(0.0, 0.7), (0.04, 0.76), (0.1, 0.8), (0.17, 0.81)] {
+                b.box_y(pos + vec3(x, y, 0.0), vec3(0.06, 0.05, 0.04), 0.0, Color::new(0.75, 0.6, 0.35, 1.0));
+            }
+            let flick = 0.06 + 0.03 * (time * 31.0 + m.id as f32).sin();
+            b.sphere_n(pos + vec3(0.22, 0.83, 0.0), flick, 1.0, Color::new(1.0, 0.75, 0.2, 1.0), 4, 6);
+            // the painted band shows whose it is; the trigger ring shows where not to drive
+            b.cyl(pos + vec3(0.0, 0.3, 0.0), 0.305, 0.07, if lit { Color::new(1.0, 0.15, 0.1, 1.0) } else { team });
+            if m.armed() {
+                for k in 0..24 {
+                    let a = TAU * k as f32 / 24.0;
+                    b.box_y(pos + vec3(a.cos(), 0.0, a.sin()) * (crate::ctf::MINE_TRIGGER / UNIT) + vec3(0.0, 0.03, 0.0), vec3(0.1, 0.01, 0.04), -a - FRAC_PI_2, team);
+                }
+            }
         }
     }
 
@@ -1195,17 +1564,48 @@ impl Scene {
             b.sphere_n(c, 0.17, 1.0, Color::new(1.0, 1.0, 1.0, 1.0), 4, 6);
             return;
         }
-        b.box_y(w3(p.x, p.y, 0.5 + bob), vec3(0.38, 0.38, 0.38), time * 1.6, col);
-        b.box_y(w3(p.x, p.y, 0.5 + bob), vec3(0.22, 0.46, 0.22), time * 1.6 + 0.8, Color::new(1.0, 1.0, 1.0, 1.0));
+        let c = w3(p.x, p.y, 0.45 + bob);
+        let yaw = time * 1.2;
+        let side = vec3(yaw.cos(), 0.0, yaw.sin());
+        let white = Color::new(0.95, 0.95, 0.92, 1.0);
+        match p.kind {
+            PickupKind::Heal => {
+                // first-aid case with a red cross on the lid
+                b.box_y(c, vec3(0.55, 0.28, 0.4), yaw, white);
+                b.box_y(c + vec3(0.0, 0.15, 0.0), vec3(0.3, 0.03, 0.09), yaw, RED);
+                b.box_y(c + vec3(0.0, 0.151, 0.0), vec3(0.09, 0.03, 0.3), yaw, RED);
+            }
+            PickupKind::Ammo | PickupKind::Rapid => {
+                let brass = Color::new(0.85, 0.65, 0.22, 1.0);
+                for i in -1..=1 {
+                    let q = c + side * (i as f32 * 0.17);
+                    b.cyl(q, 0.07, 0.34, brass);
+                    b.sphere_n(q + vec3(0.0, 0.17, 0.0), 0.069, 1.7, col, 5, 8);
+                }
+            }
+            PickupKind::Shield => {
+                b.sphere_n(c, 0.27, 1.2, col, 8, 12);
+                b.cyl(c, 0.31, 0.07, white);
+            }
+            _ => {
+                // fuel can
+                b.box_y(c, vec3(0.34, 0.46, 0.2), yaw, col);
+                b.box_y(c + vec3(0.0, 0.27, 0.0), vec3(0.22, 0.07, 0.07), yaw, col);
+                b.cyl(c + side * 0.11 + vec3(0.0, 0.28, 0.0), 0.04, 0.1, white);
+            }
+        }
     }
 
     /// A chunky cartoon tank: rolling tracks on real wheels, sloped hull,
     /// fenders, dome turret with a muzzle-braked cannon, headlights,
     /// exhaust, and a waving team flag on the antenna.
-    pub fn draw_tank(&self, b: &mut Batch, t: &Tank, k: usize, time: f32, tr: (f32, f32), pips: bool, hi: bool) {
+    pub fn draw_tank(&self, b: &mut Batch, t: &Tank, k: usize, time: f32, tr: (f32, f32), fx: Fx, recoil: f32, pips: bool, hi: bool) {
         // model scale per class; collision radius stays 0.45
         let S: f32 = match t.kind { 1 => 0.96, 2 => 1.2, _ => 1.1 };
-        let q = Quat::from_rotation_y(-t.angle);
+        let q0 = Quat::from_rotation_y(-t.angle);
+        // suspension: the hull pitches and rolls on its springs, the turret rides along
+        let wt = q0 * Quat::from_rotation_z(fx.pitch) * Quat::from_rotation_x(fx.roll) * q0.inverse();
+        let q = wt * q0;
         let base = w3(t.x, t.y, 0.0);
         let at = |l: Vec3| base + q * (l * S);
         let sz = |v: Vec3| v * S;
@@ -1373,8 +1773,9 @@ impl Scene {
         }
 
         // ---- turret and cannon (rotates on its own with the aim) ----
-        let qt = Quat::from_rotation_y(-t.turret);
-        let att = |l: Vec3| base + qt * (l * S);
+        let qt = wt * Quat::from_rotation_y(-t.turret);
+        // recoil slides the whole turret back along the gun
+        let att = |l: Vec3| base + qt * ((l - vec3(recoil * 0.09, 0.0, 0.0)) * S);
         let ty = deck + 0.03; // turret ring height
         b.cyl(att(vec3(0.0, ty, 0.0)), 0.26 * S, 0.06 * S, steel);
         match kind {
@@ -1498,8 +1899,15 @@ pub fn spawn_fx(out: &mut Vec<Particle>, e: &Event) {
                 out.push(Particle { pos: at, vel: vec3(a.cos() * s, rand::gen_range(0.0, 0.8), a.sin() * s), life: l, max: l, color: Color::new(1.0, 0.8, 0.3, 1.0), size: 0.07 });
             }
         }
-        EventKind::Bounce => burst(out, w3(e.x, e.y, 0.5), 6, (1.0, 3.0), (0.15, 0.3), Color::new(1.0, 1.0, 0.6, 1.0), 0.05, 2.0),
-        EventKind::Hit => burst(out, w3(e.x, e.y, 0.55), 12, (1.5, 4.0), (0.2, 0.45), Color::new(1.0, 0.55, 0.2, 1.0), 0.07, 3.0),
+        EventKind::Bounce => {
+            burst(out, w3(e.x, e.y, 0.5), 6, (1.0, 3.0), (0.15, 0.3), Color::new(1.0, 1.0, 0.6, 1.0), 0.05, 2.0);
+            burst(out, w3(e.x, e.y, 0.4), 5, (0.3, 1.2), (0.3, 0.6), Color::new(0.6, 0.53, 0.42, 0.7), 0.09, 1.5);
+        }
+        EventKind::Hit => {
+            burst(out, w3(e.x, e.y, 0.55), 12, (1.5, 4.0), (0.2, 0.45), Color::new(1.0, 0.55, 0.2, 1.0), 0.07, 3.0);
+            burst(out, w3(e.x, e.y, 0.6), 8, (2.0, 5.0), (0.4, 0.8), Color::new(0.35, 0.36, 0.38, 1.0), 0.06, 4.0);
+            burst(out, w3(e.x, e.y, 0.7), 4, (0.2, 0.7), (0.6, 1.1), Color::new(0.2, 0.2, 0.2, 0.6), 0.16, 2.0);
+        }
         EventKind::Explode => {
             let at = w3(e.x, e.y, 0.5);
             burst(out, at, 28, (1.0, 6.0), (0.4, 0.9), Color::new(1.0, 0.5, 0.15, 1.0), 0.14, 5.0);
@@ -1541,18 +1949,64 @@ pub fn draw_particles(ps: &[Particle]) {
 pub struct CamState {
     pub chase: bool,
     pub yaw: f32,
+    /// Smoothed speed of the followed tank (sim units/s) and how fast the view is turning (rad/s).
+    pub speed: f32,
+    pub turn: f32,
+    /// How hard the screen is currently shaking (fires and hits add to it, it dies away fast).
+    shake: f32,
+    last: Option<(f32, f32, f32, i32, f32)>,
 }
 
 impl CamState {
     pub fn new(chase: bool) -> Self {
-        CamState { chase, yaw: 0.0 }
+        CamState { chase, yaw: 0.0, speed: 0.0, turn: 0.0, shake: 0.0, last: None }
     }
 
-    pub fn camera(&mut self, world: &World, my_id: u32, _dt: f32) -> Camera3D {
+    /// Shake the view, e.g. for a blast nearby.
+    pub fn jolt(&mut self, s: f32) {
+        self.shake = (self.shake + s).min(1.5);
+    }
+
+    /// Strength of the speed blur (0..1) and its sideways component for quick turns (-1..1).
+    pub fn blur(&self, kind: u8) -> (f32, f32) {
+        let top = stats(kind).speed;
+        let radial = ((self.speed - top * 0.95) / (top * 0.5)).clamp(0.0, 1.0);
+        let pan = (self.turn / 5.0).clamp(-1.0, 1.0);
+        (radial, if pan.abs() < 0.3 { 0.0 } else { pan })
+    }
+
+    /// Tracks how the followed tank moves so the camera can lag, stretch and shake.
+    fn follow(&mut self, t: &Tank, dt: f32) {
+        let dt = dt.clamp(0.001, 0.05);
+        if let Some((lx, ly, lyaw, lhp, lcd)) = self.last {
+            let d = (t.x - lx).hypot(t.y - ly);
+            let v = if d > 80.0 { 0.0 } else { d / dt };
+            self.speed += (v - self.speed) * (1.0 - (-dt / 0.15).exp());
+            let mut dy = self.yaw - lyaw;
+            while dy > PI {
+                dy -= TAU;
+            }
+            while dy < -PI {
+                dy += TAU;
+            }
+            self.turn += (dy / dt - self.turn) * (1.0 - (-dt / 0.08).exp());
+            if t.cooldown > lcd + 0.001 {
+                self.shake += 0.35;
+            }
+            if t.hp < lhp {
+                self.shake += 1.0;
+            }
+        }
+        self.shake = (self.shake * (-dt * 7.0).exp()).min(1.5);
+        self.last = Some((t.x, t.y, self.yaw, t.hp, t.cooldown));
+    }
+
+    pub fn camera(&mut self, world: &World, my_id: u32, dt: f32) -> Camera3D {
         let aspect = screen_width() / screen_height();
         let me = world.tank(my_id).filter(|t| t.alive);
         if self.chase {
             if let Some(t) = me {
+                self.follow(t, dt);
                 // Over-the-shoulder: the camera looks where the turret aims
                 // (`self.yaw` is the aim angle, set by the input code).
                 let (sn, c) = self.yaw.sin_cos();
@@ -1575,13 +2029,18 @@ impl CamState {
                         break;
                     }
                 }
-                let base = at(dist);
+                // speed pulls the camera back and widens the view; shots and hits shake it
+                let stretch = (self.speed / UNIT * 0.06).min(0.45);
+                let base = at(dist) - vec3(c, 0.0, sn) * stretch;
                 let height = 1.9 + 1.2 * (dist / 4.4); // always above the cover
+                let tm = get_time() as f32;
+                let sh = self.shake * 0.05;
+                let jolt = |f: f32| vec3((tm * 57.0 * f).sin(), (tm * 71.0 * f).sin(), (tm * 49.0 * f).sin()) * sh;
                 return Camera3D {
-                    position: vec3(base.x, height, base.z),
-                    target: tp + vec3(c * 4.0, 0.2, sn * 4.0) + right,
+                    position: vec3(base.x, height, base.z) + jolt(1.0),
+                    target: tp + vec3(c * 4.0, 0.2, sn * 4.0) + right + jolt(0.7) * 0.6,
                     up: vec3(0.0, 1.0, 0.0),
-                    fovy: 55f32.to_radians(),
+                    fovy: (55.0 + 7.0 * (self.speed / stats(t.kind).speed).clamp(0.0, 1.5)).to_radians(),
                     ..Default::default()
                 };
             }
@@ -1627,12 +2086,12 @@ mod tests {
     fn tracks_roll_together_when_driving_forward() {
         let mut w = world();
         let mut tr = TrackAnim::default();
-        tr.update(&w);
+        tr.update(&w, 0.016);
         for _ in 0..30 {
             let t = w.tank_mut(0).unwrap();
             t.x += t.angle.cos() * 2.0;
             t.y += t.angle.sin() * 2.0;
-            tr.update(&w);
+            tr.update(&w, 0.016);
         }
         let (l, r) = tr.get(0);
         assert!(l > 0.5 && (l - r).abs() < 1e-3, "l={l} r={r}");
@@ -1642,10 +2101,10 @@ mod tests {
     fn tracks_counter_roll_when_spinning_in_place() {
         let mut w = world();
         let mut tr = TrackAnim::default();
-        tr.update(&w);
+        tr.update(&w, 0.016);
         for _ in 0..30 {
             w.tank_mut(0).unwrap().angle += 0.05; // clockwise turn, no travel
-            tr.update(&w);
+            tr.update(&w, 0.016);
         }
         let (l, r) = tr.get(0);
         assert!(l > 0.1 && r < -0.1 && (l + r).abs() < 1e-3, "l={l} r={r}");
@@ -1655,12 +2114,12 @@ mod tests {
     fn tracks_stand_still_when_parked_or_dead() {
         let mut w = world();
         let mut tr = TrackAnim::default();
-        tr.update(&w);
-        tr.update(&w);
+        tr.update(&w, 0.016);
+        tr.update(&w, 0.016);
         assert_eq!(tr.get(0), (0.0, 0.0));
         w.tank_mut(0).unwrap().alive = false;
         w.tank_mut(0).unwrap().x += 30.0;
-        tr.update(&w);
+        tr.update(&w, 0.016);
         assert_eq!(tr.get(0), (0.0, 0.0));
     }
 }

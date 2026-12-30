@@ -20,6 +20,7 @@ struct Sounds {
     explosion: Sound,
     powerup: Sound,
     music: Sound,
+    wind: Sound,
 }
 
 impl Audio {
@@ -32,11 +33,15 @@ impl Audio {
                 explosion: load_sound_from_bytes(include_bytes!("../assets/audio/sfx_explosion.wav")).await.ok()?,
                 powerup: load_sound_from_bytes(include_bytes!("../assets/audio/sfx_powerup.wav")).await.ok()?,
                 music: load_sound_from_bytes(include_bytes!("../assets/audio/music_classical.wav")).await.ok()?,
+                wind: load_sound_from_bytes(include_bytes!("../assets/audio/amb_wind.wav")).await.ok()?,
             })
         }
         .await;
         let mut a = Audio { sounds, music_vol, sfx_vol, music_playing: false };
         a.apply_music();
+        if let Some(s) = &a.sounds {
+            play_sound(&s.wind, PlaySoundParams { looped: true, volume: a.sfx_vol * 0.25 });
+        }
         a
     }
 
@@ -47,6 +52,9 @@ impl Audio {
 
     pub fn set_sfx(&mut self, v: f32) {
         self.sfx_vol = v.clamp(0.0, 1.0);
+        if let Some(s) = &self.sounds {
+            set_sound_volume(&s.wind, self.sfx_vol * 0.25);
+        }
     }
 
     /// Start, retune or stop the looping music to match the volume.
@@ -65,7 +73,7 @@ impl Audio {
         }
     }
 
-    pub fn play_event(&self, e: &Event) {
+    pub fn play_event(&self, e: &Event, gain: f32) {
         let Some(s) = &self.sounds else { return };
         if self.sfx_vol <= 0.0 {
             return;
@@ -77,7 +85,7 @@ impl Audio {
             EventKind::Explode => &s.explosion,
             EventKind::Pickup => &s.powerup,
         };
-        play_sound(snd, PlaySoundParams { looped: false, volume: self.sfx_vol });
+        play_sound(snd, PlaySoundParams { looped: false, volume: self.sfx_vol * gain });
     }
 
     #[allow(dead_code)]

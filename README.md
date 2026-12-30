@@ -125,3 +125,14 @@ score secret and reveals it, with a scoreboard, at the end.
 CTF is played in the **Foundry** arena: machine gates guard each base and fire single straight shots every 2.6 s (the barrel glows first). Gate shots never hurt the gate's own team; shields block them. The arena has no fence, just a painted boundary line.
 
 Three arenas, chosen on the menu (key A) or by the host in the lobby: **Meadow** (the original), **Foundry** and **Facility** (a steel bunker with a grated corridor and turret bays). Foundry and Facility have machine gates that work in every game mode.
+
+## Lighting
+
+Surfaces are shaded with a physically based model (GGX specular, Fresnel, roughness and metalness per part) lit by a sun plus sky/ground light, and the sun casts real shadows from a shadow map (`src/pbr.rs`). Turn shadows off in Settings on slower phones. If the GPU rejects the shaders the game falls back to the old flat shading.
+
+## Feel
+
+- **Mass and inertia:** tanks ease up to speed and coast to a stop instead of snapping; a heavy tank is slower to start and stop than a scout (`sim::inertia`).
+- **Follow-through:** the hull pitches and rolls on springs when accelerating, braking, turning, firing or taking a hit; the turret recoils on every shot; the chase camera pulls back, widens and shakes with speed, shots and hits.
+- **Cues in the world:** ammo, reload and boost rings are painted on the ground behind your tank; damaged tanks smoke; boosting shows exhaust flames and dust; bullets leave a fading streak.
+- **Motion blur:** a radial / sideways blur while boosting or whipping the view round (Settings: BLUR ON/OFF).

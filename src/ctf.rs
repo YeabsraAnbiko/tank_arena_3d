@@ -18,9 +18,9 @@ pub const FLAG_PICK_R: f32 = 30.0;
 pub const FLAG_HOME_R: f32 = 40.0;
 pub const FLAG_RETURN_SECS: f32 = 12.0;
 pub const MINE_ARM: f32 = 1.0;
-pub const MINE_LIFE: f32 = 25.0;
-pub const MINE_TRIGGER: f32 = 30.0;
-pub const MINE_BLAST: f32 = 70.0;
+pub const MINE_LIFE: f32 = 12.0;
+pub const MINE_TRIGGER: f32 = 55.0;
+pub const MINE_BLAST: f32 = 130.0;
 pub const MINE_DAMAGE: i32 = 2;
 pub const SPREAD_TIME: f32 = 8.0;
 /// Bot ids start here so they never clash with humans.
@@ -106,7 +106,7 @@ pub struct PStat {
 
 /// Cheap bot navigation: a coarse grid of cells a tank can stand on.
 #[derive(Clone, Debug)]
-struct Nav {
+pub(crate) struct Nav {
     cols: usize,
     rows: usize,
     blocked: Vec<bool>,
@@ -115,7 +115,7 @@ struct Nav {
 const CELL: f32 = 20.0;
 
 impl Nav {
-    fn build(obstacles: &[Obstacle]) -> Nav {
+    pub(crate) fn build(obstacles: &[Obstacle]) -> Nav {
         let (cols, rows) = ((ARENA_W / CELL) as usize, (ARENA_H / CELL) as usize);
         let mut blocked = vec![false; cols * rows];
         for r in 0..rows {
@@ -158,7 +158,7 @@ impl Nav {
     }
 
     /// Breadth-first path from `from` to `to` as cell-centre waypoints.
-    fn path(&self, from: (f32, f32), to: (f32, f32)) -> Vec<(f32, f32)> {
+    pub(crate) fn path(&self, from: (f32, f32), to: (f32, f32)) -> Vec<(f32, f32)> {
         let s = self.cell(from.0, from.1);
         let g = self.nearest_free(self.cell(to.0, to.1).0, self.cell(to.0, to.1).1);
         let mut prev = vec![usize::MAX; self.cols * self.rows];
@@ -463,6 +463,7 @@ impl World {
             t.stamina = 1.0;
             t.shield_t = SPAWN_SHIELD;
             t.respawn_t = 0.0;
+            t.vfwd = 0.0;
             t.dead_seen = false;
             t.held = false;
             t.moving = false;
@@ -563,9 +564,7 @@ impl World {
             owner_of.push((m.x, m.y, m.team, m.owner, m.life > 0.0));
         }
         for (x, y, team, owner, live) in owner_of {
-            if !live {
-                continue; // timed out quietly
-            }
+            let _ = live; // a bomb that times out still goes off
             self.events.push(Event { kind: EventKind::Explode, x, y, a: 0.0 });
             for t in self.tanks.iter_mut() {
                 if t.alive && t.team != team && (t.x - x).hypot(t.y - y) < MINE_BLAST && t.shield_t <= 0.0 {

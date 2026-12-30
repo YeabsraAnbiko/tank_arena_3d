@@ -6,8 +6,37 @@
 
 use std::f32::consts::PI;
 
-pub const ARENA_W: f32 = 1440.0;
-pub const ARENA_H: f32 = 800.0;
+pub const ARENA_W: f32 = 1800.0;
+pub const ARENA_H: f32 = 1000.0;
+/// Layouts are authored on the old 1440x800 plan, then spread out by this much.
+const SPREAD: f32 = 1.25;
+const BASE_W: f32 = ARENA_W / SPREAD;
+
+fn spread(mut v: Vec<Obstacle>) -> Vec<Obstacle> {
+    for o in &mut v {
+        o.x = (o.x + o.w / 2.0) * SPREAD - o.w / 2.0;
+        o.y = (o.y + o.h / 2.0) * SPREAD - o.h / 2.0;
+    }
+    v
+}
+
+fn spread_gates(mut v: Vec<Gate>) -> Vec<Gate> {
+    for g in &mut v {
+        g.x *= SPREAD;
+        g.y *= SPREAD;
+    }
+    v
+}
+
+/// Whether nothing solid stands between two points (water and mud are flat).
+pub fn sees(obstacles: &[Obstacle], a: (f32, f32), b: (f32, f32)) -> bool {
+    let n = ((b.0 - a.0).hypot(b.1 - a.1) / 10.0).ceil().max(1.0) as u32;
+    (1..n).all(|i| {
+        let t = i as f32 / n as f32;
+        let (x, y) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        !obstacles.iter().any(|o| !matches!(o.kind, ObstacleKind::Pond | ObstacleKind::Mud) && x > o.x && x < o.x + o.w && y > o.y && y < o.y + o.h)
+    })
+}
 
 pub const TANK_R: f32 = 18.0;
 pub const TANK_SPEED: f32 = 110.0;
@@ -52,6 +81,27 @@ pub struct TankStats {
     pub ammo: i32,
     pub cooldown: f32,
     pub reload: f32,
+}
+
+/// Seconds a tank takes to get up to speed (heavier = slower to start, slower to stop).
+pub fn inertia(kind: u8) -> f32 {
+    match kind {
+        1 => 0.12,
+        2 => 0.32,
+        3 => 0.20,
+        _ => 0.17,
+    }
+}
+
+impl Tank {
+    /// Eases the forward speed towards `want` (braking is quicker than accelerating).
+    fn ease_speed(&mut self, want: f32, dt: f32) {
+        let tau = inertia(self.kind) * if want.abs() < self.vfwd.abs() { 0.6 } else { 1.0 };
+        self.vfwd += (want - self.vfwd) * (1.0 - (-dt / tau).exp());
+        if want == 0.0 && self.vfwd.abs() < 1.0 {
+            self.vfwd = 0.0;
+        }
+    }
 }
 
 pub fn stats(kind: u8) -> TankStats {
@@ -200,6 +250,10 @@ impl Obstacle {
 /// Fixed, left/right symmetric layout. Spawn lanes (x < 150 and x > 1290) stay
 /// clear. Because it is fixed, it never has to be sent over the network.
 pub fn default_obstacles() -> Vec<Obstacle> {
+    spread(base_default_obstacles())
+}
+
+fn base_default_obstacles() -> Vec<Obstacle> {
     use ObstacleKind::*;
     let o = |x: f32, y: f32, w: f32, h: f32, kind| Obstacle { x, y, w, h, kind };
     // left half; every item is mirrored to the right side
@@ -222,7 +276,7 @@ pub fn default_obstacles() -> Vec<Obstacle> {
     let mut v = Vec::new();
     for ob in left.iter() {
         v.push(ob.clone());
-        v.push(Obstacle { x: ARENA_W - ob.x - ob.w, ..ob.clone() });
+        v.push(Obstacle { x: BASE_W - ob.x - ob.w, ..ob.clone() });
     }
     // centre pieces (self-symmetric)
     v.push(o(680.0, 360.0, 80.0, 80.0, Tower));
@@ -258,6 +312,10 @@ impl Gate {
 /// The "Foundry" arena for capture the flag: a steel works with a slag pit in
 /// the middle, walled-off centre lane and a pair of gates guarding each base.
 pub fn foundry_obstacles() -> Vec<Obstacle> {
+    spread(base_foundry_obstacles())
+}
+
+fn base_foundry_obstacles() -> Vec<Obstacle> {
     use ObstacleKind::*;
     let o = |x: f32, y: f32, w: f32, h: f32, kind| Obstacle { x, y, w, h, kind };
     let left = [
@@ -279,7 +337,7 @@ pub fn foundry_obstacles() -> Vec<Obstacle> {
     let mut v = Vec::new();
     for ob in left.iter() {
         v.push(ob.clone());
-        v.push(Obstacle { x: ARENA_W - ob.x - ob.w, ..ob.clone() });
+        v.push(Obstacle { x: BASE_W - ob.x - ob.w, ..ob.clone() });
     }
     // the slag pit and the tower over it
     v.push(o(620.0, 340.0, 200.0, 120.0, Mud));
@@ -321,6 +379,10 @@ pub fn arena_gates(a: u8) -> Vec<Gate> {
 /// bays per team that shoot straight across the field, top ones down and
 /// bottom ones up.
 pub fn facility_obstacles() -> Vec<Obstacle> {
+    spread(base_facility_obstacles())
+}
+
+fn base_facility_obstacles() -> Vec<Obstacle> {
     use ObstacleKind::*;
     let o = |x: f32, y: f32, w: f32, h: f32, kind| Obstacle { x, y, w, h, kind };
     let left = [
@@ -344,7 +406,7 @@ pub fn facility_obstacles() -> Vec<Obstacle> {
     let mut v = Vec::new();
     for ob in left.iter() {
         v.push(ob.clone());
-        v.push(Obstacle { x: ARENA_W - ob.x - ob.w, ..ob.clone() });
+        v.push(Obstacle { x: BASE_W - ob.x - ob.w, ..ob.clone() });
     }
     // staggered barriers in the middle of the corridor
     v.push(o(700.0, 200.0, 40.0, 110.0, Block));
@@ -353,26 +415,34 @@ pub fn facility_obstacles() -> Vec<Obstacle> {
 }
 
 pub fn facility_gates() -> Vec<Gate> {
+    spread_gates(base_facility_gates())
+}
+
+fn base_facility_gates() -> Vec<Gate> {
     let period = 2.6;
     let down = PI / 2.0;
     let mk = |x: f32, y: f32, angle: f32, team: u8, off: f32| Gate { x, y, angle, team, period, timer: off };
     vec![
         mk(435.0, 150.0, down, 0, 1.0),
         mk(435.0, 650.0, -down, 0, 1.0 + period / 2.0),
-        mk(ARENA_W - 435.0, 150.0, down, 1, 1.0 + period / 2.0),
-        mk(ARENA_W - 435.0, 650.0, -down, 1, 1.0),
+        mk(BASE_W - 435.0, 150.0, down, 1, 1.0 + period / 2.0),
+        mk(BASE_W - 435.0, 650.0, -down, 1, 1.0),
     ]
 }
 
 /// Two gates per base, staggered, firing out into the arena.
 pub fn foundry_gates() -> Vec<Gate> {
+    spread_gates(base_foundry_gates())
+}
+
+fn base_foundry_gates() -> Vec<Gate> {
     let period = 2.6;
     let mk = |x: f32, y: f32, angle: f32, team: u8, off: f32| Gate { x, y, angle, team, period, timer: off };
     vec![
         mk(250.0, 260.0, 0.0, 0, 1.0),
         mk(250.0, 540.0, 0.0, 0, 1.0 + period / 2.0),
-        mk(ARENA_W - 250.0, 260.0, PI, 1, 1.0 + period / 2.0),
-        mk(ARENA_W - 250.0, 540.0, PI, 1, 1.0),
+        mk(BASE_W - 250.0, 260.0, PI, 1, 1.0 + period / 2.0),
+        mk(BASE_W - 250.0, 540.0, PI, 1, 1.0),
     ]
 }
 
@@ -392,6 +462,8 @@ pub struct Ai {
     pub fire_wait: f32,
     /// Seconds until the AI considers driving.
     pub drive_wait: f32,
+    /// Next point to head for while no enemy is in view.
+    pub goal: Option<(f32, f32)>,
 }
 
 /// One player's input for a frame. `drive == false` is the classic scheme
@@ -482,6 +554,9 @@ pub struct Tank {
     /// Boost stamina, 0..1.
     pub stamina: f32,
     boost_lock: bool,
+    /// Signed speed along the hull (units/s). Tanks have mass: it eases towards the
+    /// wanted speed instead of jumping to it.
+    pub vfwd: f32,
     pub kind: u8,
     pub mud: bool,
     /// Capture the flag: held mystery item (0 none, 1 bomb, 2 shield, 3 spread), spread-shot time left.
@@ -524,6 +599,7 @@ impl Tank {
             turret: angle,
             stamina: 1.0,
             boost_lock: false,
+            vfwd: 0.0,
             kind: 0,
             mud: false,
             item: 0,
@@ -536,7 +612,7 @@ impl Tank {
             spawn: (x, y, angle),
             ctrl: Control::default(),
             ai: if ai {
-                Some(Ai { mode: AiMode::Idle, fire_wait: 1.0, drive_wait: 1.5 })
+                Some(Ai { mode: AiMode::Idle, fire_wait: 1.0, drive_wait: 1.5, goal: None })
             } else {
                 None
             },
@@ -872,11 +948,12 @@ impl World {
         }
         t.was_held = t.held;
 
-        if t.moving {
-            let s = t.speed() * dt;
-            t.x += t.angle.cos() * s;
-            t.y += t.angle.sin() * s;
-        } else {
+        let want = if t.moving { t.speed() } else { 0.0 };
+        t.ease_speed(want, dt);
+        let s = t.vfwd * dt;
+        t.x += t.angle.cos() * s;
+        t.y += t.angle.sin() * s;
+        if !t.moving {
             t.angle = wrap_angle(t.angle + t.rot_dir * TANK_ROT * stats(t.kind).turn * dt);
         }
         t.turret = t.angle;
@@ -909,8 +986,10 @@ impl World {
             t.stamina = (t.stamina + BOOST_REGEN * dt).min(1.0);
         }
         let dir = if th < 0.0 { -1.0 } else { 1.0 };
-        t.x += t.angle.cos() * speed * dir * dt;
-        t.y += t.angle.sin() * speed * dir * dt;
+        t.ease_speed(speed * dir, dt);
+        let v = t.vfwd;
+        t.x += t.angle.cos() * v * dt;
+        t.y += t.angle.sin() * v * dt;
 
         let d = wrap_angle(c.aim - t.turret);
         let step = TURRET_RATE * dt;
@@ -1233,7 +1312,7 @@ impl World {
                     // nearest enemy
                     let target = snapshot
                         .iter()
-                        .filter(|s| s.4 && s.1 != t.team)
+                        .filter(|s| s.4 && s.1 != t.team && (s.2 - t.x).hypot(s.3 - t.y) < 750.0 && sees(&self.obstacles, (t.x, t.y), (s.2, s.3)))
                         .min_by(|a, b| {
                             let da = (a.2 - t.x).hypot(a.3 - t.y);
                             let db = (b.2 - t.x).hypot(b.3 - t.y);
@@ -1247,7 +1326,28 @@ impl World {
                             continue;
                         }
                     }
-                    if ai.drive_wait <= 0.0 {
+                    // nobody in view: sweep towards the enemy, with a spell at a patrol post every third leg
+                    let mut ready = true;
+                    if target.is_some() {
+                        ai.goal = None;
+                    } else if ai.drive_wait <= 0.0 {
+                        let goal = *ai.goal.get_or_insert_with(|| {
+                            let posts = [(0.3, 0.2), (0.7, 0.3), (0.7, 0.8), (0.3, 0.7)];
+                            let leg = (self.time / 12.0) as usize + t.id as usize;
+                            let enemy = snapshot.iter().filter(|s| s.4 && s.1 != t.team).map(|s| (s.2, s.3)).next();
+                            let (px, py) = posts[leg % posts.len()];
+                            let dest = match enemy {
+                                Some(e) if leg % 3 != 0 => e,
+                                _ => (px * ARENA_W, py * ARENA_H),
+                            };
+                            let path = crate::ctf::Nav::build(&self.obstacles).path((t.x, t.y), dest);
+                            path.get(3).or_else(|| path.last()).copied().unwrap_or(dest)
+                        });
+                        let diff = wrap_angle((goal.1 - t.y).atan2(goal.0 - t.x) - t.angle);
+                        ready = diff.abs() < 0.25 || ai.drive_wait < -6.0;
+                    }
+                    if ai.drive_wait <= 0.0 && ready {
+                        ai.goal = None;
                         ai.mode = AiMode::Drive(self.rng.range(0.45, 1.1));
                     }
                 }
@@ -1464,7 +1564,7 @@ mod tests {
         w.tanks.clear();
         w.bullets.push(Bullet { x: 500.0, y: 30.0, vx: BULLET_SPEED, vy: 0.0, bounces: 0, owner: 9, team: 0 });
         let mut bounces = 0;
-        for _ in 0..600 {
+        for _ in 0..900 {
             w.step(0.016);
             bounces += w.events.iter().filter(|e| e.kind == EventKind::Bounce).count();
             w.events.clear();
@@ -1694,7 +1794,7 @@ mod tests {
         r.tank_mut(0).unwrap().ctrl = drive_ctrl(-1.0, 0.0, 0.0);
         for w in [&mut f, &mut r] {
             w.tank_mut(0).unwrap().x = 500.0;
-            w.tank_mut(0).unwrap().y = 600.0; // clear lane, away from the central rock
+            w.tank_mut(0).unwrap().y = ARENA_H - 40.0; // clear lane below all the cover
         }
         for _ in 0..20 {
             f.step(0.016);
@@ -1820,6 +1920,35 @@ mod tests {
         assert!(Control::decode("nonsense").is_none());
         assert!(Control::decode("1,0,x,0,0,0,0,0").is_none());
         assert!(Control::decode("1,0,NaN,0,0,0,0,0").is_none());
+    }
+
+    #[test]
+    fn tanks_have_mass_and_heavier_ones_are_slower_to_move() {
+        let reach = |kind: u8| {
+            let mut w = duel();
+            w.tank_mut(0).unwrap().kind = kind;
+            w.tank_mut(0).unwrap().ctrl = Control { drive: true, throttle: 1.0, ..Default::default() };
+            w.step(0.02);
+            let first = w.tank(0).unwrap().vfwd;
+            for _ in 0..100 {
+                w.step(0.02);
+            }
+            (first, w.tank(0).unwrap().vfwd, stats(kind).speed)
+        };
+        let (f0, v0, top0) = reach(0);
+        assert!(f0 < top0 * 0.3, "does not jump to full speed: {f0}");
+        assert!(v0 > top0 * 0.95, "gets there: {v0}");
+        let (fh, _, toph) = reach(2);
+        assert!(fh / toph < f0 / top0, "heavy tank starts slower");
+        // letting go coasts for a moment instead of stopping dead
+        let mut w = duel();
+        w.tank_mut(0).unwrap().ctrl = Control { drive: true, throttle: 1.0, ..Default::default() };
+        for _ in 0..60 {
+            w.step(0.02);
+        }
+        w.tank_mut(0).unwrap().ctrl = Control { drive: true, ..Default::default() };
+        w.step(0.02);
+        assert!(w.tank(0).unwrap().vfwd > 5.0);
     }
 
     #[test]
