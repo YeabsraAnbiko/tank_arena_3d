@@ -62,8 +62,41 @@ Allow the game through Windows Firewall (private networks) the first time you ho
 
 Using the Docker image maintained for macroquad (no local Android SDK needed):
 
+Crates come from the local `vendor/` folder, so the container downloads none.
+Keep this in `.cargo/config.toml` in the project root:
+
+```toml
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+```
+
+Run `cargo vendor` on your computer first, and again whenever dependencies
+change.
+
+The `notfl3/cargo-apk` image ships an older Rust than the dependencies need, so
+build a local image with a newer one. Download the compiler once (about 150 MB;
+`wget -c` resumes if the connection drops), then build the image from it:
+
 ```bash
-docker run --rm -v "$(pwd)":/root/src -w /root/src notfl3/cargo-apk \
+mkdir -p toolchain && cd toolchain
+for f in rustc-1.97.0-x86_64-unknown-linux-gnu \
+         rust-std-1.97.0-x86_64-unknown-linux-gnu \
+         rust-std-1.97.0-aarch64-linux-android \
+         rust-std-1.97.0-armv7-linux-androideabi; do
+  until wget -c https://static.rust-lang.org/dist/$f.tar.xz; do sleep 10; done
+done
+cd ..
+docker build -t tank-apk -f Dockerfile toolchain
+```
+
+Then, from the project root:
+
+```bash
+docker run --rm --network none -e CARGO_NET_OFFLINE=true \
+  -v "$(pwd)":/root/src -w /root/src -v tank-apk-keys:/root/.android tank-apk \
   cargo quad-apk build --release
 # APK: target/android-artifacts/release/apk/tank_arena_3d.apk
 adb install -r target/android-artifacts/release/apk/tank_arena_3d.apk

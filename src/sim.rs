@@ -1340,7 +1340,7 @@ impl World {
                                 Some(e) if leg % 3 != 0 => e,
                                 _ => (px * ARENA_W, py * ARENA_H),
                             };
-                            let path = crate::ctf::Nav::build(&self.obstacles).path((t.x, t.y), dest);
+                            let path = crate::ctf::cached_path(&self.obstacles, (t.x, t.y), dest);
                             path.get(3).or_else(|| path.last()).copied().unwrap_or(dest)
                         });
                         let diff = wrap_angle((goal.1 - t.y).atan2(goal.0 - t.x) - t.angle);

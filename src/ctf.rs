@@ -105,6 +105,19 @@ pub struct PStat {
 }
 
 /// Cheap bot navigation: a coarse grid of cells a tank can stand on.
+/// A route for the deathmatch bots; the grid is rebuilt only when the layout changes.
+pub(crate) fn cached_path(obstacles: &[Obstacle], from: (f32, f32), to: (f32, f32)) -> Vec<(f32, f32)> {
+    thread_local!(static NAV: std::cell::RefCell<Option<(u64, Nav)>> = std::cell::RefCell::new(None));
+    let key = obstacles.iter().flat_map(|o| [o.x, o.y, o.w, o.h]).fold(obstacles.len() as u64, |k, v| k.wrapping_mul(1_000_003) ^ v.to_bits() as u64);
+    NAV.with(|n| {
+        let mut n = n.borrow_mut();
+        if n.as_ref().map_or(true, |c| c.0 != key) {
+            *n = Some((key, Nav::build(obstacles)));
+        }
+        n.as_ref().map_or_else(Vec::new, |c| c.1.path(from, to))
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Nav {
     cols: usize,

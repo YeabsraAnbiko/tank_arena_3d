@@ -92,7 +92,9 @@ vec3 aces(vec3 x) {
 
 void main() {
     vec4 tex = texture2D(Texture, uv);
+#ifdef CUTOUT
     if (tex.a < 0.4) discard;
+#endif
     vec3 albedo = pow(vcol.rgb * tex.rgb, vec3(2.2));
 
     vec3 N = vec3(0.0, 1.0, 0.0);
@@ -208,6 +210,8 @@ pub fn look(metal_arena: bool) -> Look {
 
 pub struct Pbr {
     pub material: Material,
+    /// The same lighting, but see-through texels are dropped (leaves, grass).
+    cutout: Material,
     shadow_material: Material,
     map: RenderTarget,
     size: (u32, u32),
@@ -254,6 +258,30 @@ impl Pbr {
                 return None;
             }
         };
+        let cutout = match load_material(
+            ShaderSource::Glsl { vertex: VERT, fragment: &FRAG.replacen("#version 100", "#version 100\n#define CUTOUT", 1) },
+            MaterialParams {
+                pipeline_params: pipeline(),
+                uniforms: vec![
+                    u("LightVP", UniformType::Mat4),
+                    u("CamPos", UniformType::Float3),
+                    u("SunDir", UniformType::Float3),
+                    u("SunCol", UniformType::Float3),
+                    u("SkyCol", UniformType::Float3),
+                    u("GroundCol", UniformType::Float3),
+                    u("Params", UniformType::Float4),
+                    u("Def", UniformType::Float4),
+                    u("Fog", UniformType::Float4),
+                ],
+                textures: vec!["ShadowMap".to_string()],
+            },
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("PBR shader unavailable: {e:?}");
+                return None;
+            }
+        };
         let shadow_material = match load_material(
             ShaderSource::Glsl { vertex: SHADOW_VERT, fragment: SHADOW_FRAG },
             MaterialParams {
@@ -274,7 +302,8 @@ impl Pbr {
         let map = render_target(size.0, size.1);
         map.texture.set_filter(FilterMode::Nearest);
         material.set_texture("ShadowMap", map.texture.clone());
-        Some(Pbr { material, shadow_material, map, size })
+        cutout.set_texture("ShadowMap", map.texture.clone());
+        Some(Pbr { material, cutout, shadow_material, map, size })
     }
 
     /// The camera that looks at the arena from the sun, framed tightly around it.
@@ -327,17 +356,26 @@ impl Pbr {
 
     /// Switches to the PBR material with this frame's light.
     pub fn use_main(&self, eye: Vec3, lk: &Look, light_vp: Mat4, shadows: bool, floor: (f32, f32)) {
-        let m = &self.material;
-        m.set_uniform("LightVP", light_vp);
-        m.set_uniform("CamPos", eye);
-        m.set_uniform("SunDir", lk.sun_dir);
-        m.set_uniform("SunCol", lk.sun);
-        m.set_uniform("SkyCol", lk.sky);
-        m.set_uniform("GroundCol", lk.ground);
-        m.set_uniform("Params", vec4(if shadows { 1.0 } else { 0.0 }, 1.0 / self.size.0 as f32, 1.0 / self.size.1 as f32, 0.05));
-        m.set_uniform("Def", vec4(floor.0, floor.1, 0.0, 0.0));
-        m.set_uniform("Fog", lk.fog);
-        gl_use_material(m);
+        for m in [&self.cutout, &self.material] {
+            m.set_uniform("LightVP", light_vp);
+            m.set_uniform("CamPos", eye);
+            m.set_uniform("SunDir", lk.sun_dir);
+            m.set_uniform("SunCol", lk.sun);
+            m.set_uniform("SkyCol", lk.sky);
+            m.set_uniform("GroundCol", lk.ground);
+            m.set_uniform("Params", vec4(if shadows { 1.0 } else { 0.0 }, 1.0 / self.size.0 as f32, 1.0 / self.size.1 as f32, 0.05));
+            m.set_uniform("Def", vec4(floor.0, floor.1, 0.0, 0.0));
+            m.set_uniform("Fog", lk.fog);
+        }
+        gl_use_material(&self.material);
+    }
+
+    pub fn use_cutout(&self) {
+        gl_use_material(&self.cutout);
+    }
+
+    pub fn use_solid(&self) {
+        gl_use_material(&self.material);
     }
 
     pub fn end_main(&self) {

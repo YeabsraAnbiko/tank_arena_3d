@@ -293,10 +293,23 @@ void main() { uv = texcoord; wp = position; gl_Position = Projection * Model * v
     const F: &str = "#version 100
 precision highp float;
 varying vec2 uv; varying vec3 wp;
-uniform vec3 CamPos; uniform float Time;
+uniform vec3 CamPos; uniform float Time; uniform float Mud;
+float hs(vec2 p) { return fract(sin(dot(p, vec2(12.9, 78.2))) * 4375.8); }
+float ns(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hs(i), hs(i + vec2(1, 0)), f.x), mix(hs(i + vec2(0, 1)), hs(i + 1.0), f.x), f.y); }
 void main() {
     vec2 p = uv * 2.0 - 1.0;
     float edge = pow(pow(abs(p.x), 4.0) + pow(abs(p.y), 4.0), 0.25) + 0.035 * sin(wp.x * 5.0) * sin(wp.z * 6.0);
+    if (Mud > 0.5) {
+        float n = ns(wp.xz * 2.2), fine = ns(wp.xz * 11.0);
+        if (edge + (n - 0.5) * 0.35 + (fine - 0.5) * 0.12 > 0.98) discard;
+        vec3 m = mix(vec3(0.20, 0.13, 0.07), vec3(0.37, 0.27, 0.15), n * 0.6 + fine * 0.4);
+        float rut = smoothstep(0.55, 1.0, sin(wp.z * 11.0 + n * 3.0)) * step(abs(abs(p.y) - 0.35), 0.18);
+        m *= 1.0 - 0.35 * rut;
+        float wet = smoothstep(0.58, 0.68, ns(wp.xz * 1.3 + 7.0));
+        float gl = 0.25 + 0.6 * pow(1.0 - max(normalize(CamPos - wp).y, 0.0), 3.0);
+        gl_FragColor = vec4(mix(m, mix(m * 0.6, vec3(0.55, 0.66, 0.78), gl), wet), 1.0);
+        return;
+    }
     if (edge > 1.0) discard;
     vec2 s = vec2(0.0);
     s += vec2(0.8, 0.6) * cos(dot(wp.xz, vec2(4.0, 3.0)) + Time * 1.7);
@@ -319,12 +332,24 @@ void main() {
         ShaderSource::Glsl { vertex: V, fragment: F },
         MaterialParams {
             pipeline_params: macroquad::miniquad::PipelineParams { depth_test: macroquad::miniquad::Comparison::LessOrEqual, depth_write: true, ..Default::default() },
-            uniforms: vec![macroquad::miniquad::UniformDesc::new("CamPos", macroquad::miniquad::UniformType::Float3), macroquad::miniquad::UniformDesc::new("Time", macroquad::miniquad::UniformType::Float1)],
+            uniforms: vec![macroquad::miniquad::UniformDesc::new("CamPos", macroquad::miniquad::UniformType::Float3), macroquad::miniquad::UniformDesc::new("Time", macroquad::miniquad::UniformType::Float1), macroquad::miniquad::UniformDesc::new("Mud", macroquad::miniquad::UniformType::Float1)],
             ..Default::default()
         },
     )
     .map_err(|e| eprintln!("water shader unavailable: {e:?}"))
     .ok()
+}
+
+/// Four sides and a lid standing on `c`.
+fn textured_box(out: &mut Vec<[Vertex; 4]>, c: Vec3, size: Vec3, yaw: f32, tone: f32) {
+    let q = Quat::from_rotation_y(yaw);
+    let (x, z) = (q * vec3(size.x / 2.0, 0.0, 0.0), q * vec3(0.0, 0.0, size.z / 2.0));
+    let up = vec3(0.0, size.y, 0.0);
+    let col = Color::new(tone, tone, tone, 1.0);
+    for (o, r) in [(z, x), (x, -z), (-z, -x), (-x, z)] {
+        out.push(card(c + o, r, up, o, col));
+    }
+    out.push(card(c + up + z, x, -z * 2.0, Vec3::Y, col));
 }
 
 /// Textured cut-out quads, split to stay under macroquad's per-draw limits.
@@ -811,6 +836,8 @@ pub struct Scene {
     leaves: Texture2D,
     blades: Texture2D,
     water: Option<Material>,
+    crate_tex: Texture2D,
+    concrete: Texture2D,
 }
 
 const HAZE: Color = Color::new(0.80, 0.88, 0.92, 1.0);
@@ -837,6 +864,8 @@ impl Scene {
             leaves: Texture2D::from_file_with_format(include_bytes!("../assets/textures/leaves.png"), None),
             blades: Texture2D::from_file_with_format(include_bytes!("../assets/textures/grass.png"), None),
             water: water_material(),
+            crate_tex: Texture2D::from_file_with_format(include_bytes!("../assets/textures/crate.png"), None),
+            concrete: Texture2D::from_file_with_format(include_bytes!("../assets/textures/concrete.png"), None),
             statics: [empty_statics(), empty_statics(), empty_statics()],
             tufts: [Vec::new(), Vec::new(), Vec::new()],
         };
@@ -888,7 +917,7 @@ impl Scene {
 
     fn make_tufts(&self, obstacles: &[Obstacle]) -> Vec<Tuft> {
         let mut v = Vec::new();
-        for k in 0..650 {
+        for k in 0..if cfg!(target_os = "android") { 400 } else { 650 } {
             let x = 18.0 + hash(k, 1, 70) * (ARENA_W - 36.0);
             let y = 18.0 + hash(k, 2, 70) * (ARENA_H - 36.0);
             if obstacles.iter().any(|o| x > o.x - 14.0 && x < o.x + o.w + 14.0 && y > o.y - 14.0 && y < o.y + o.h + 14.0) {
@@ -1014,6 +1043,9 @@ impl Scene {
             light_vp = m;
             if self.shadows.get() {
                 shadows = true;
+            }
+            static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if shadows && FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 0 {
                 p.begin_shadow_pass(&lcam);
                 for m in st.solid.iter().chain(&st.brick) {
                     draw_mesh(m);
@@ -1051,9 +1083,16 @@ impl Scene {
             PROF_VERTS.fetch_add(m.vertices.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
 
+        if let Some(p) = &self.pbr {
+            p.use_cutout();
+        }
         for m in &st.foliage {
             draw_mesh(m);
         }
+        if let Some(p) = &self.pbr {
+            p.use_solid();
+        }
+        self.skins(&world.obstacles);
 
         let mut b = self.batch.borrow_mut();
         b.no_blobs = shadows;
@@ -1063,7 +1102,13 @@ impl Scene {
                 self.draw_obstacle(&mut b, o, i);
             }
         }
+        if let Some(p) = &self.pbr {
+            p.use_cutout();
+        }
         self.draw_grass(&mut b, time, ai);
+        if let Some(p) = &self.pbr {
+            p.use_solid();
+        }
         self.draw_actors(&mut b, world, time, tracks, hide_pips_of, eye);
         b.flush();
         b.no_blobs = false;
@@ -1095,9 +1140,11 @@ impl Scene {
             m.set_uniform("CamPos", eye);
             m.set_uniform("Time", time);
             gl_use_material(m);
-            for o in world.obstacles.iter().filter(|o| o.kind == ObstacleKind::Pond) {
+            for o in world.obstacles.iter().filter(|o| matches!(o.kind, ObstacleKind::Pond | ObstacleKind::Mud)) {
+                let mud = o.kind == ObstacleKind::Mud;
+                m.set_uniform("Mud", if mud { 1.0f32 } else { 0.0 });
                 let (w, d) = (o.w / UNIT + 0.3, o.h / UNIT + 0.3);
-                let c = w3(o.x + o.w / 2.0, o.y + o.h / 2.0, 0.025);
+                let c = w3(o.x + o.w / 2.0, o.y + o.h / 2.0, if mud { 0.018 } else { 0.025 });
                 draw_mesh(&Mesh {
                     vertices: [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].iter().map(|&(u, v)| Vertex::new2(c + vec3((u - 0.5) * w, 0.0, (v - 0.5) * d), vec2(u, v), WHITE)).collect(),
                     indices: vec![0, 1, 2, 0, 2, 3],
@@ -1367,6 +1414,33 @@ impl Scene {
     }
 
     /// Swaying tufts of grass scattered over the arena floor.
+    /// Textured faces for crates and concrete barriers.
+    fn skins(&self, obstacles: &[Obstacle]) {
+        let (mut wood, mut stone) = (Vec::new(), Vec::new());
+        for (i, o) in obstacles.iter().enumerate() {
+            let c = w3(o.x + o.w / 2.0, o.y + o.h / 2.0, 0.0);
+            let (w, d) = (o.w / UNIT, o.h / UNIT);
+            match o.kind {
+                ObstacleKind::Crate => {
+                    let n = (w.min(d) / 0.75).round().max(1.0) as i32;
+                    let (cw, cd) = (w / n as f32, d / n as f32);
+                    for x in 0..n {
+                        for z in 0..n {
+                            let at = c + vec3((x as f32 + 0.5) * cw - w / 2.0, 0.0, (z as f32 + 0.5) * cd - d / 2.0);
+                            textured_box(&mut wood, at, vec3(cw - 0.04, 0.62, cd - 0.04), 0.0, 0.85 + 0.15 * hash(x + i as i32, z, 21));
+                        }
+                    }
+                    textured_box(&mut wood, c + vec3(0.0, 0.62, 0.0), vec3(w * 0.5, 0.5, d * 0.5), 0.3, 1.0);
+                }
+                ObstacleKind::Block => textured_box(&mut stone, c, vec3(w, 0.68, d), 0.0, 1.0),
+                _ => {}
+            }
+        }
+        for m in cards(&wood, &self.crate_tex).into_iter().chain(cards(&stone, &self.concrete)) {
+            draw_mesh(&m);
+        }
+    }
+
     fn draw_grass(&self, _b: &mut Batch, time: f32, ai: usize) {
         let mut q = Vec::new();
         for tf in &self.tufts[ai] {
@@ -1388,36 +1462,19 @@ impl Scene {
         let (w, d) = (o.w / UNIT, o.h / UNIT);
         match o.kind {
             ObstacleKind::Rock => {
-                let shade_k = 0.85 + 0.2 * hash(idx as i32, 1, 5);
-                let base = Color::new(0.50 * shade_k, 0.50 * shade_k, 0.53 * shade_k, 1.0);
-                b.box_y(w3(cx, cy, 0.3), vec3(w, 0.6, d), 0.0, base);
-                b.box_y(w3(cx, cy, 0.68), vec3(w * 0.78, 0.3, d * 0.78), 0.0, Color::new(0.58 * shade_k, 0.58 * shade_k, 0.6 * shade_k, 1.0));
-                b.box_y(w3(cx - o.w * 0.12, cy + o.h * 0.1, 0.95), vec3(w * 0.4, 0.26, d * 0.42), 0.35, Color::new(0.64 * shade_k, 0.64 * shade_k, 0.66 * shade_k, 1.0));
-                for k in 0..3 {
-                    let a = hash(idx as i32, k, 9) * 6.28;
-                    let r = 0.14 + 0.1 * hash(idx as i32, k, 4);
-                    let px = cx + a.cos() * (o.w / 2.0 + 4.0);
-                    let py = cy + a.sin() * (o.h / 2.0 + 4.0);
-                    b.box_y(w3(px, py, r * 0.5), vec3(r * 1.6, r, r * 1.3), a, Color::new(0.42, 0.42, 0.45, 1.0));
+                // lumpy boulders with pebbles round the foot
+                for k in 0..11 {
+                    let h = |n| hash(idx as i32, k * 7 + n, 9);
+                    let big = k < 4;
+                    let a = h(0) * TAU;
+                    let reach = if big { 0.22 } else { 0.62 };
+                    let rr = if big { 0.34 + 0.16 * h(1) } else { 0.07 + 0.08 * h(1) };
+                    let sh = 0.38 + 0.18 * h(2);
+                    let at = w3(cx, cy, rr * 0.5) + vec3(a.cos() * w * reach, 0.0, a.sin() * d * reach);
+                    b.sphere_n(at, rr * w.min(d).max(0.8), 0.7 + 0.3 * h(3), Color::new(sh, sh, sh * 0.96, 1.0), 4, 6);
                 }
             }
-            ObstacleKind::Crate => {
-                let n = ((w.min(d)) / 0.75).round().max(1.0) as i32;
-                let c = w3(cx, cy, 0.0);
-                for i in 0..n {
-                    for j in 0..n {
-                        let sh = 0.85 + 0.2 * hash(i + idx as i32 * 5, j, 21);
-                        let col = Color::new(0.62 * sh, 0.44 * sh, 0.24 * sh, 1.0);
-                        let (px, pz) = (c.x + (i as f32 - (n - 1) as f32 / 2.0) * (w / n as f32), c.z + (j as f32 - (n - 1) as f32 / 2.0) * (d / n as f32));
-                        let (cw, cd) = (w / n as f32 - 0.03, d / n as f32 - 0.03);
-                        b.box_y(vec3(px, 0.3, pz), vec3(cw, 0.6, cd), hash(i, j, 22) * 0.1, col);
-                        b.box_y(vec3(px, 0.61, pz), vec3(cw * 0.96, 0.03, cd * 0.96), 0.0, Color::new(0.45 * sh, 0.32 * sh, 0.18 * sh, 1.0));
-                        b.box_y(vec3(px, 0.3, pz), vec3(cw + 0.02, 0.07, cd + 0.02), 0.0, Color::new(0.4, 0.28, 0.16, 1.0)); // straps
-                    }
-                }
-                // one crate stacked on top
-                b.box_y(vec3(c.x, 0.9, c.z), vec3(w * 0.5, 0.5, d * 0.5), 0.3, Color::new(0.7, 0.5, 0.28, 1.0));
-            }
+            ObstacleKind::Crate | ObstacleKind::Block => {} // textured, see `skins`
             ObstacleKind::Pond => {
                 let c = w3(cx, cy, 0.0);
                 for k in 0..7 {
@@ -1426,29 +1483,12 @@ impl Scene {
                     b.box_y(vec3(rx, 0.1, rz), vec3(0.025, 0.2, 0.025), 0.0, Color::new(0.35, 0.5, 0.2, 1.0)); // reeds
                 }
             }
-            ObstacleKind::Mud => {
-                let c = w3(cx, cy, 0.0);
-                b.box_y(vec3(c.x, 0.004, c.z), vec3(w, 0.01, d), 0.0, Color::new(0.30, 0.21, 0.13, 1.0));
-                b.box_y(vec3(c.x, 0.009, c.z), vec3(w * 0.78, 0.01, d * 0.72), 0.3, Color::new(0.24, 0.17, 0.1, 1.0));
-                for k in 0..6 {
-                    let a = idx as f32 * 2.1 + k as f32 * 1.1;
-                    b.box_y(vec3(c.x + a.cos() * w * 0.3, 0.016, c.z + a.sin() * d * 0.3), vec3(0.3, 0.008, 0.18), a, Color::new(0.4, 0.3, 0.2, 1.0)); // puddle sheen
-                }
-            }
+            ObstacleKind::Mud => {} // drawn with the water shader
             ObstacleKind::Tree => {
                 let c = w3(cx, cy, 0.0);
                 let g = 0.85 + 0.3 * hash(idx as i32, 3, 24);
                 b.shadow(vec3(c.x + 0.3, 0.01, c.z + 0.25), 0.8, 0.65, 0.0);
                 b.box_y(vec3(c.x, 0.5, c.z), vec3(0.3, 1.0, 0.3), 0.0, Color::new(0.38, 0.26, 0.16, 1.0));
-            }
-            ObstacleKind::Block => {
-                let c = w3(cx, cy, 0.0);
-                b.box_y(vec3(c.x, 0.3, c.z), vec3(w, 0.6, d), 0.0, Color::new(0.62, 0.62, 0.6, 1.0));
-                b.box_y(vec3(c.x, 0.64, c.z), vec3(w * 0.96, 0.08, d * 0.9), 0.0, Color::new(0.7, 0.7, 0.68, 1.0));
-                for k in 0..(w / 0.5).max(1.0) as i32 {
-                    let (px, _) = (c.x - w / 2.0 + 0.25 + k as f32 * 0.5, 0);
-                    b.box_y(vec3(px, 0.3, c.z + d / 2.0 + 0.003), vec3(0.2, 0.2, 0.01), 0.0, Color::new(0.9, 0.75, 0.1, 1.0)); // hazard stripes
-                }
             }
             ObstacleKind::Tower => {
                 let c = w3(cx, cy, 0.0);
@@ -1487,7 +1527,11 @@ impl Scene {
                         let (sx, sz) = if long_x { (cell - 0.04, thick - 0.04) } else { (thick - 0.04, cell - 0.04) };
                         let (px, pz) = if long_x { (along, 0.0) } else { (0.0, along) };
                         let base = w3(cx, cy, 0.0);
-                        b.box_y(vec3(base.x + px, 0.12 + row as f32 * 0.22, base.z + pz), vec3(sx, 0.22, sz), 0.0, col);
+                        for o in [-0.26f32, 0.0, 0.26] {
+                            let (ox, oz) = if long_x { (o * cell, 0.0) } else { (0.0, o * cell) };
+                            b.sphere_n(base + vec3(px + ox, 0.14 + row as f32 * 0.24, pz + oz), thick * 0.45, 0.14 / (thick * 0.45), col, 5, 8);
+                        }
+                        let _ = (sx, sz);
                     }
                 }
             }
