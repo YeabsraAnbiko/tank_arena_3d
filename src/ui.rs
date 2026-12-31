@@ -181,7 +181,9 @@ impl Ui {
         let pressed = self.down && !matches!(style, Style::Disabled) && Vec2::from(mouse_position()).x >= r.x && r.contains(Vec2::from(mouse_position()));
         let fill = if pressed { Color::new(fill.r * 1.25, fill.g * 1.25, fill.b * 1.25, 1.0) } else { fill };
         draw_rectangle(r.x, r.y, r.w, r.h, fill);
-        draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0 * self.u, edge);
+        // flat plate with one accent strip down the leading edge
+        draw_rectangle(r.x, r.y, (if pressed { 12.0 } else { 6.0 }) * self.u, r.h, edge);
+        draw_rectangle(r.x, r.y + r.h - self.u, r.w, self.u, Color::new(1.0, 1.0, 1.0, 0.12));
         self.rects.push(r);
         let size = (h * 0.46).min(34.0);
         self.text_fit(label, x + w / 2.0, y + h / 2.0, size, tc, Align::Center, w - 24.0);

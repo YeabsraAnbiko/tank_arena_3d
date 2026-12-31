@@ -56,13 +56,13 @@ pub const RAPID_MULT: f32 = 0.35;
 pub const BUFF_TIME: f32 = 6.0;
 pub const SHIELD_TIME: f32 = 5.0;
 // Drive (chase-camera) controls
-pub const DRIVE_TURN: f32 = 2.3;
+pub const DRIVE_TURN: f32 = 3.4;
 pub const REVERSE_MULT: f32 = 0.6;
 pub const BOOST_MULT: f32 = 1.7;
 /// Stamina is 0..1; these are per-second rates.
 pub const BOOST_DRAIN: f32 = 1.0 / 1.3;
 pub const BOOST_REGEN: f32 = 1.0 / 3.5;
-pub const TURRET_RATE: f32 = 7.0;
+pub const TURRET_RATE: f32 = 11.0;
 /// Delay between the last kill and the game-over screen so the explosion plays.
 pub const END_DELAY: f32 = 1.5;
 /// Slow-down factor while a tank sits in mud.
@@ -96,7 +96,7 @@ pub fn inertia(kind: u8) -> f32 {
 impl Tank {
     /// Eases the forward speed towards `want` (braking is quicker than accelerating).
     fn ease_speed(&mut self, want: f32, dt: f32) {
-        let tau = inertia(self.kind) * if want.abs() < self.vfwd.abs() { 0.6 } else { 1.0 };
+        let tau = inertia(self.kind) * 0.6 * if want.abs() < self.vfwd.abs() { 0.6 } else { 1.0 };
         self.vfwd += (want - self.vfwd) * (1.0 - (-dt / tau).exp());
         if want == 0.0 && self.vfwd.abs() < 1.0 {
             self.vfwd = 0.0;

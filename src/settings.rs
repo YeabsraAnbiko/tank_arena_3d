@@ -29,7 +29,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { name: "Player".into(), music: 0.5, sfx: 0.8, match_type: 2, chase_cam: false, sens: 1.0, tank: 0, aim_stick: false, aim_drive: false, tap_fire: false, arena: 0, shadows: true, blur: true }
+        Settings { name: "Player".into(), music: 0.5, sfx: 0.8, match_type: 2, chase_cam: cfg!(target_os = "android"), sens: 1.0, tank: 0, aim_stick: false, aim_drive: false, tap_fire: false, arena: 0, shadows: !cfg!(target_os = "android"), blur: !cfg!(target_os = "android") }
     }
 }
 

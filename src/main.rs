@@ -35,7 +35,7 @@ fn conf() -> Conf {
         window_width: 1280,
         window_height: 720,
         high_dpi: true,
-        sample_count: 4,
+        sample_count: if cfg!(target_os = "android") { 1 } else { 4 },
         icon: Some(window_icon()),
         ..Default::default()
     }
@@ -1187,10 +1187,10 @@ fn team_tap(ui: &Ui, roster: &[RosterEntry], mt: u8, me: u32) -> Option<u8> {
 // ------------------------------------------------------------------- play ----
 
 // Touch layout in virtual 1280x720 coordinates: (centre x, centre y, radius).
-const FIRE_BTN: (f32, f32, f32) = (1130.0, 560.0, 90.0);
-const BOOST_BTN: (f32, f32, f32) = (975.0, 625.0, 58.0);
-const RELOAD_BTN: (f32, f32, f32) = (1190.0, 410.0, 46.0);
-const ITEM_BTN: (f32, f32, f32) = (1050.0, 420.0, 50.0);
+const FIRE_BTN: (f32, f32, f32) = (1130.0, 540.0, 100.0);
+const BOOST_BTN: (f32, f32, f32) = (970.0, 630.0, 62.0);
+const RELOAD_BTN: (f32, f32, f32) = (1200.0, 390.0, 50.0);
+const ITEM_BTN: (f32, f32, f32) = (990.0, 470.0, 54.0);
 const STICK_R: f32 = 95.0;
 // "aim + drive button" touch layout
 const DRIVE_BTN: (f32, f32, f32) = (190.0, 540.0, 105.0);
@@ -1336,7 +1336,10 @@ fn touch_input(app: &mut App) -> (f32, f32, bool, bool, bool) {
         let v = app.ui.to_virtual(t.position);
         if let Some((id, origin)) = app.touch.stick {
             if id == t.id {
-                stick_delta = Some(v - origin);
+                let d = v - origin;
+                let pull = d.clamp_length_max(STICK_R * 1.35);
+                app.touch.stick = Some((id, v - pull));
+                stick_delta = Some(pull);
                 continue;
             }
         }
@@ -1350,16 +1353,27 @@ fn touch_input(app: &mut App) -> (f32, f32, bool, bool, bool) {
                     let m = if m.abs() < 0.12 { 0.0 } else { m };
                     app.aim += m * 2.8 * sens * get_frame_time();
                 } else {
-                    app.aim += (v.x - last.x) * 0.006 * sens;
+                    let dx = v.x - last.x;
+                    // slow drags stay precise, quick flicks turn further
+                    app.aim += dx * 0.008 * sens * (1.0 + (dx.abs() / 25.0).min(1.5));
                 }
                 app.touch.look_moved = app.touch.look_moved.max((v - app.touch.look_origin).length());
                 app.touch.look = Some((id, v));
+                let o = app.touch.look_origin;
+                fire |= (o.x - FIRE_BTN.0).hypot(o.y - FIRE_BTN.1) <= FIRE_BTN.2;
                 continue;
             }
         }
         let inside = |b: (f32, f32, f32)| (v.x - b.0).hypot(v.y - b.1) <= b.2;
         if inside(FIRE_BTN) {
             fire = true;
+            if t.phase == TouchPhase::Started && app.touch.look.is_none() {
+                app.touch.look = Some((t.id, v));
+                app.touch.look_origin = v;
+                app.touch.look_t0 = get_time() as f32;
+                app.touch.look_moved = 100.0; // never counts as a tap
+                app.touch.look_knob = Vec2::ZERO;
+            }
         } else if inside(BOOST_BTN) {
             boost = true;
         } else if inside(RELOAD_BTN) {
@@ -1400,7 +1414,8 @@ fn touch_input(app: &mut App) -> (f32, f32, bool, bool, bool) {
     }
     if let Some(d) = stick_delta {
         app.touch.knob = d;
-        let m = (d.length() / STICK_R).min(1.0);
+        boost |= d.length() > STICK_R * 1.2;
+        let m = (d.length() / (STICK_R * 0.7)).min(1.0);
         if m > 0.18 {
             let r = screen_drive(app.aim, hull, d.x, -d.y, m);
             steer = r.0;
@@ -1419,15 +1434,38 @@ fn draw_touch_controls(app: &App) {
         (r.x, r.y)
     };
     let (fire, boost, reload) = app.touch.flags;
-    for (b, label, on, col) in [
-        (FIRE_BTN, "FIRE", fire, Color::new(1.0, 0.35, 0.3, 1.0)),
-        (BOOST_BTN, "BOOST", boost, Color::new(1.0, 0.75, 0.2, 1.0)),
-        (RELOAD_BTN, "R", reload, Color::new(0.5, 0.8, 1.0, 1.0)),
-    ] {
+    for (b, kind, on) in [(FIRE_BTN, 0, fire), (BOOST_BTN, 1, boost), (RELOAD_BTN, 2, reload)] {
         let (x, y) = at(b.0, b.1);
-        draw_circle(x, y, b.2 * u, Color::new(col.r, col.g, col.b, if on { 0.55 } else { 0.22 }));
-        draw_circle_lines(x, y, b.2 * u, 3.0 * u, Color::new(col.r, col.g, col.b, 0.9));
-        app.ui.text(label, b.0, b.1, if b.2 > 80.0 { 30.0 } else { 24.0 }, TEXT, Align::Center);
+        let r = b.2 * u * if on { 0.93 } else { 1.0 };
+        let ink = if on { Color::new(1.0, 0.82, 0.2, 1.0) } else { Color::new(1.0, 1.0, 1.0, 0.85) };
+        draw_circle(x, y, r, Color::new(0.03, 0.05, 0.08, if on { 0.65 } else { 0.4 }));
+        draw_circle_lines(x, y, r, 3.0 * u, ink);
+        let k = r * 0.45;
+        match kind {
+            0 => {
+                // crosshair
+                draw_circle_lines(x, y, k * 0.75, 5.0 * u, ink);
+                for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    draw_line(x + dx * k * 0.45, y + dy * k * 0.45, x + dx * k * 1.25, y + dy * k * 1.25, 5.0 * u, ink);
+                }
+            }
+            1 => {
+                // double chevron
+                for o in [-0.45, 0.35] {
+                    let cy = y + o * k;
+                    draw_line(x - k * 0.7, cy + k * 0.4, x, cy - k * 0.35, 6.0 * u, ink);
+                    draw_line(x, cy - k * 0.35, x + k * 0.7, cy + k * 0.4, 6.0 * u, ink);
+                }
+            }
+            _ => {
+                // three shells
+                for i in -1..=1 {
+                    let sx = x + i as f32 * k * 0.6;
+                    draw_rectangle(sx - k * 0.18, y - k * 0.4, k * 0.36, k * 1.1, ink);
+                    draw_circle(sx, y - k * 0.4, k * 0.18, ink);
+                }
+            }
+        }
     }
     if let Some(me) = app.world.tank(app.my_id).filter(|_| app.world.ctf.is_some()) {
         let col = if me.item == 0 { Color::new(0.6, 0.6, 0.65, 1.0) } else { let c = crate::ctf::item_rgb(me.item); Color::new(c.0, c.1, c.2, 1.0) };
@@ -1943,37 +1981,43 @@ fn draw_hud(app: &mut App, me_alive: bool) {
         ui.text("SCORES REVEALED AT THE END", VW / 2.0, 100.0, 15.0, DIM, Align::Center);
     } else {
         ui.fill(VW / 2.0 - 170.0, 14.0, 340.0, 46.0, Color::new(0.0, 0.0, 0.0, 0.45));
-        ui.text(&format!("BLUE {}/{}", alive(0), total(0)), VW / 2.0 - 160.0, 37.0, 24.0, TEAM_BLUE, Align::Left);
-        ui.text(&format!("{}/{} RED", alive(1), total(1)), VW / 2.0 + 160.0, 37.0, 24.0, TEAM_RED, Align::Right);
+        ui.text("VS", VW / 2.0, 37.0, 20.0, DIM, Align::Center);
+        for (team, col, dir) in [(0u8, TEAM_BLUE, -1.0f32), (1, TEAM_RED, 1.0)] {
+            for i in 0..total(team) {
+                let x = VW / 2.0 + dir * (40.0 + i as f32 * 30.0) - 11.0;
+                ui.fill(x, 24.0, 22.0, 26.0, if i < alive(team) { col } else { Color::new(1.0, 1.0, 1.0, 0.12) });
+            }
+        }
     }
 
     if let Some(t) = w.tank(app.my_id) {
         if t.alive {
-            // bottom-left status plate (moves up on touch so the stick has room)
-            let py = if drive && app.touch_mode { 20.0 + 70.0 } else { 600.0 };
-            let (px, ph) = if drive { (16.0, 112.0) } else { (16.0, 104.0) };
-            ui.fill(px, py, 430.0, ph, Color::new(0.0, 0.0, 0.0, 0.5));
+            // one slim bar, bottom centre: health | boost | ammo
+            let (px, py) = (VW / 2.0 - 200.0, 632.0);
+            ui.fill(px, py, 400.0, 74.0, Color::new(0.02, 0.04, 0.07, 0.62));
+            ui.fill(px, py, 400.0, 3.0, Color::new(1.0, 0.82, 0.2, 0.9));
+            let low = t.hp <= 1;
+            ui.text(&format!("{}", t.hp), px + 22.0, py + 34.0, 40.0, if low { Color::new(1.0, 0.4, 0.35, 1.0) } else { TEXT }, Align::Left);
             for i in 0..t.max_hp() {
-                let c = if i < t.hp { Color::new(0.4, 1.0, 0.45, 1.0) } else { Color::new(0.25, 0.3, 0.25, 1.0) };
-                ui.fill(30.0 + i as f32 * 40.0, py + 14.0, 32.0, 24.0, c);
+                let c = if i < t.hp { Color::new(0.45, 0.95, 0.55, 1.0) } else { Color::new(1.0, 1.0, 1.0, 0.15) };
+                ui.fill(px + 22.0 + i as f32 * 20.0, py + 60.0, 16.0, 6.0, c);
             }
             if t.reloading() {
-                let f = 1.0 - t.reload / t.reload_time();
-                ui.fill(30.0, py + 52.0, 220.0, 20.0, Color::new(0.2, 0.2, 0.2, 1.0));
-                ui.fill(30.0, py + 52.0, 220.0 * f, 20.0, Color::new(1.0, 0.7, 0.2, 1.0));
-                ui.text("RELOADING", 262.0, py + 62.0, 20.0, ACCENT, Align::Left);
+                ui.text("RELOAD", px + 378.0, py + 34.0, 22.0, ACCENT, Align::Right);
+                ui.fill(px + 260.0, py + 60.0, 118.0 * (1.0 - t.reload / t.reload_time()), 6.0, ACCENT);
             } else {
+                ui.text(&format!("{}/{}", t.ammo, t.max_ammo()), px + 378.0, py + 34.0, 34.0, if t.ammo == 0 { ACCENT } else { TEXT }, Align::Right);
+                let step = 118.0 / t.max_ammo().max(1) as f32;
                 for i in 0..t.max_ammo() {
-                    let c = if i < t.ammo { Color::new(1.0, 0.85, 0.3, 1.0) } else { Color::new(0.3, 0.3, 0.3, 1.0) };
-                    ui.fill(30.0 + i as f32 * 36.0, py + 52.0, 26.0, 20.0, c);
+                    let c = if i < t.ammo { Color::new(1.0, 0.85, 0.3, 1.0) } else { Color::new(1.0, 1.0, 1.0, 0.15) };
+                    ui.fill(px + 260.0 + i as f32 * step, py + 60.0, step - 4.0, 6.0, c);
                 }
             }
             if drive {
-                let locked = t.stamina < 0.3;
-                let col = if locked { Color::new(0.9, 0.35, 0.3, 1.0) } else { Color::new(0.4, 0.8, 1.0, 1.0) };
-                ui.fill(30.0, py + 86.0, 220.0, 12.0, Color::new(0.2, 0.2, 0.2, 1.0));
-                ui.fill(30.0, py + 86.0, 220.0 * t.stamina.clamp(0.0, 1.0), 12.0, col);
-                ui.text("BOOST", 262.0, py + 92.0, 18.0, DIM, Align::Left);
+                let col = if t.stamina < 0.3 { Color::new(0.9, 0.35, 0.3, 1.0) } else { Color::new(0.4, 0.8, 1.0, 1.0) };
+                ui.text("BOOST", px + 200.0, py + 30.0, 14.0, DIM, Align::Center);
+                ui.fill(px + 160.0, py + 46.0, 80.0, 6.0, Color::new(1.0, 1.0, 1.0, 0.15));
+                ui.fill(px + 160.0, py + 46.0, 80.0 * t.stamina.clamp(0.0, 1.0), 6.0, col);
             }
             let mut buffs = Vec::new();
             if t.speed_t > 0.0 {
@@ -1992,14 +2036,14 @@ fn draw_hud(app: &mut App, me_alive: bool) {
                     let c = crate::ctf::item_rgb(t.item);
                     (format!("ITEM: {}{}", crate::ctf::item_label(t.item), if app.touch_mode { "" } else { "  [V]" }), Color::new(c.0, c.1, c.2, 1.0))
                 };
-                ui.text(&label, 460.0, py + 20.0 + buffs.len() as f32 * 26.0, 20.0, col, Align::Left);
+                ui.text(&label, VW / 2.0 - 200.0, py - 20.0 - buffs.len() as f32 * 26.0, 20.0, col, Align::Left);
                 if t.spread_t > 0.0 {
-                    ui.text(&format!("SPREAD {:.0}", t.spread_t.ceil()), 460.0, py + 20.0 + (buffs.len() as f32 + 1.0) * 26.0, 20.0, Color::new(0.95, 0.85, 0.3, 1.0), Align::Left);
+                    ui.text(&format!("SPREAD {:.0}", t.spread_t.ceil()), VW / 2.0 - 200.0, py - 20.0 - (buffs.len() as f32 + 1.0) * 26.0, 20.0, Color::new(0.95, 0.85, 0.3, 1.0), Align::Left);
                 }
             }
             for (i, (label, kind)) in buffs.iter().enumerate() {
                 let (r, g, b) = kind.rgb();
-                ui.text(label, 460.0, py + 20.0 + i as f32 * 26.0, 20.0, Color::new(r, g, b, 1.0), Align::Left);
+                ui.text(label, VW / 2.0 - 200.0, py - 20.0 - i as f32 * 26.0, 20.0, Color::new(r, g, b, 1.0), Align::Left);
             }
         }
     }
